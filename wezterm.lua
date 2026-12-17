@@ -195,6 +195,60 @@ local function extract_cwd(pane)
   return path
 end
 
+local function format_cwd(path, max_len)
+  if not path or path == "" then
+    return ""
+  end
+  max_len = max_len or 32
+
+  local clean = path:gsub("/+$", "")
+  if clean == "" then
+    clean = "/"
+  end
+
+  local home = HOME:gsub("/+$", "")
+  local display = clean
+  if clean == home then
+    display = "~"
+  elseif home ~= "" and clean:sub(1, #home + 1) == home .. "/" then
+    display = "~" .. clean:sub(#home + 1)
+  end
+
+  local width = wezterm.column_width and wezterm.column_width(display) or #display
+  if width <= max_len then
+    return display
+  end
+
+  local is_home = display:sub(1, 2) == "~/"
+  local is_root = display:sub(1, 1) == "/"
+  local body = is_home and display:sub(3) or (is_root and display:sub(2) or display)
+  local prefix = is_home and "~/" or (is_root and "/" or "")
+
+  local parts = {}
+  for part in body:gmatch("[^/]+") do
+    table.insert(parts, part)
+  end
+
+  if #parts >= 3 then
+    local two_tail = prefix .. "…/" .. parts[#parts - 1] .. "/" .. parts[#parts]
+    local w2 = wezterm.column_width and wezterm.column_width(two_tail) or #two_tail
+    if w2 <= max_len then
+      return two_tail
+    end
+  end
+
+  if #parts >= 2 then
+    local one_tail = prefix .. "…/" .. parts[#parts]
+    local w1 = wezterm.column_width and wezterm.column_width(one_tail) or #one_tail
+    if w1 <= max_len then
+      return one_tail
+    end
+    return wezterm.truncate_right(one_tail, math.max(1, max_len - 1)) .. "…"
+  end
+
+  return wezterm.truncate_right(display, math.max(1, max_len - 1)) .. "…"
+end
+
 local function is_git_repo(dir)
   local ok, stdout = wezterm.run_child_process({
     "/usr/bin/git",
@@ -852,7 +906,7 @@ wezterm.on("update-status", function(window, pane)
   table.insert(left_cells, { Text = " " })
   window:set_left_status(wezterm.format(left_cells))
 
-  -- ---- RIGHT STATUS: Ports · Runtimes · Git · Battery · Clock ----
+  -- ---- RIGHT STATUS: Ports · Runtimes · CWD · Git · Battery · Clock ----
   local right_cells = {}
   local cwd = extract_cwd(pane)
   maybe_refresh_probe(cwd)
@@ -878,7 +932,13 @@ wezterm.on("update-status", function(window, pane)
     end
   end
 
-  -- 3. Git branch + dirty/sync status for active pane
+  -- 3. Current working directory
+  local cwd_label = format_cwd(cwd, 32)
+  if cwd_label ~= "" then
+    push_pill(right_cells, P.surface0, P.blue, "󰉋 " .. cwd_label, false)
+  end
+
+  -- 4. Git branch + dirty/sync status for active pane
   if probe and probe.cwd == cwd and type(probe.git) == "table" and probe.git.branch then
     local g = probe.git
     local branch = wezterm.truncate_right(g.branch, 18)
@@ -898,7 +958,7 @@ wezterm.on("update-status", function(window, pane)
     push_pill(right_cells, P.surface0, col, " " .. branch .. suffix, false)
   end
 
-  -- 4. Battery
+  -- 5. Battery
   for _, b in ipairs(wezterm.battery_info()) do
     local pct = math.floor(b.state_of_charge * 100 + 0.5)
     local icon = "󰁹"

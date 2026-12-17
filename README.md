@@ -126,7 +126,7 @@ Statuses are prioritized in order from most urgent to least urgent so multi-pane
 The tab bar sits at the bottom (`tab_bar_at_bottom = true`, `use_fancy_tab_bar = false`) and updates every `500ms`:
 
 ```text
-[ Workspace ] [ AI Status ] [ Mode ] [ ZOOM ]   (1 tab) (2 tab) (+)   [ Ports ] [ Runtimes ] [ Git ] [ Battery ] [ Clock ]
+[ Workspace ] [ AI Status ] [ Mode ] [ ZOOM ]   (1 tab) (2 tab) (+)   [ Ports ] [ Runtimes ] [ CWD ] [ Git ] [ Battery ] [ Clock ]
 ```
 
 - **Left Status**:
@@ -143,6 +143,7 @@ The tab bar sits at the bottom (`tab_bar_at_bottom = true`, `use_fancy_tab_bar =
     - **Node** (green): `package.json`, `.nvmrc`, `.node-version`, `tsconfig.json`
     - **Go** (sapphire): parses `go X.Y` from `go.mod`
     - **Rust** (peach): `Cargo.toml`
+  - **Current Directory** (blue): Active pane working directory with `~` home abbreviation and smart middle truncation for deep paths.
   - **Git Status** (mauve when clean, peach when dirty): Branch name (or short SHA when detached), dirty file count (`*N`), and upstream ahead/behind counts (`↑N`, `↓N`).
   - **Battery**: Charging (sapphire), >50% (green), ≤50% (yellow), ≤20% (red).
   - **Clock**: 24-hour `HH:MM`.
