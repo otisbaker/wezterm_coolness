@@ -781,6 +781,14 @@ wezterm.on("format-tab-title", function(tab, _tabs, _panes, _cfg, hover, max_wid
   }
 end)
 
+-- Open new tabs from the "+" button in the home directory
+wezterm.on("new-tab-button-click", function(window, pane, button, _default_action)
+  if button == "Left" then
+    window:perform_action(act.SpawnCommandInNewTab({ cwd = HOME }), pane)
+    return false
+  end
+end)
+
 -- ============================================================================
 -- Custom Bottom Status Bars (Left: Workspace + AI + Modes | Right: Dev Telemetry)
 -- ============================================================================
@@ -1195,6 +1203,10 @@ config.keys = {
 
   -- Quick Select (copy hashes, paths, URLs, UUIDs in 2 keystrokes)
   { key = "Space", mods = "CTRL|SHIFT", action = act.QuickSelect },
+
+  -- New tab in home directory (~)
+  { key = "t", mods = "CMD", action = act.SpawnCommandInNewTab({ cwd = HOME }) },
+  { key = "T", mods = "CTRL|SHIFT", action = act.SpawnCommandInNewTab({ cwd = HOME }) },
 
   -- Splits (iTerm2-style muscle memory on macOS)
   { key = "d", mods = "CMD", action = act.SplitHorizontal({ domain = "CurrentPaneDomain" }) },

@@ -36,6 +36,7 @@ Installed into `~/.config/wezterm/`:
 | Shortcut | Action | Details |
 | --- | --- | --- |
 | `Ctrl+Shift+P` / `Cmd+Shift+P` | Fuzzy Project & Workspace Switcher | Jump to any active workspace or spawn a named workspace for any directory in `~/dev`. |
+| `Cmd+T` / `Ctrl+Shift+T` / `+` | Open new tab in `~` | Always starts new tabs in your home directory instead of inheriting the current pane's CWD. |
 | `Cmd+D` | Split pane side-by-side (horizontal) | iTerm2-style split in current domain. |
 | `Cmd+Shift+D` | Split pane top/bottom (vertical) | iTerm2-style split in current domain. |
 | `Cmd+Shift+Z` | Toggle pane zoom | Displays a `ZOOM` indicator in the status bar and tab. |
