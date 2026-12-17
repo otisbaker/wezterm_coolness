@@ -1,0 +1,794 @@
+#!/usr/bin/env python3
+"""Interactive live monitor for running Antigravity CLI sessions.
+
+Combines live process + WezTerm pane discovery with Antigravity lifecycle hook
+states (~/.cache/agy-sessions/*.json) in a Catppuccin Frappe TUI.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+CACHE_DIR = Path.home() / ".cache" / "agy-sessions"
+SUMMARY_FILE = CACHE_DIR / "_summary.json"
+WEZTERM_BIN = "/opt/homebrew/bin/wezterm"
+
+# Catppuccin Frappe ANSI 24-bit helpers
+def fg(hex_color: str) -> str:
+    h = hex_color.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return f"\033[38;2;{r};{g};{b}m"
+
+
+def bg(hex_color: str) -> str:
+    h = hex_color.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return f"\033[48;2;{r};{g};{b}m"
+
+
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+
+C_TEXT = fg("#c6d0f5")
+C_SUB1 = fg("#b5bfe2")
+C_SUB0 = fg("#a5adce")
+C_OVER0 = fg("#737994")
+C_SURF2 = fg("#626880")
+C_MAUVE = fg("#ca9ee6")
+C_BLUE = fg("#8caaee")
+C_LAV = fg("#babbf1")
+C_SAPPHIRE = fg("#85c1dc")
+C_GREEN = fg("#a6d189")
+C_PEACH = fg("#ef9f76")
+C_YELLOW = fg("#e5c890")
+C_RED = fg("#e78284")
+BG_SEL = bg("#414559")
+BG_HDR = bg("#292c3c")
+
+SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+
+def parse_file_uri(uri: str) -> str:
+    if not uri:
+        return ""
+    if uri.startswith("file://"):
+        parsed = urlparse(uri)
+        return unquote(parsed.path)
+    return uri
+
+
+def pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def get_running_agy_processes() -> dict[int, dict]:
+    """Return {pid: {pid, ppid, etime, args, cwd}} for running agy CLI processes."""
+    procs: dict[int, dict] = {}
+    try:
+        out = subprocess.check_output(
+            ["ps", "-axo", "pid=,ppid=,etime=,comm=,args="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+    except Exception:
+        return procs
+
+    for line in out.splitlines():
+        parts = line.strip().split(None, 4)
+        if len(parts) < 5:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        etime, comm, args = parts[2], parts[3], parts[4]
+        comm_base = os.path.basename(comm).lower()
+        args_low = args.lower()
+
+        # Skip helper daemons, desktop app bundles, and our own scripts
+        if any(
+            skip in args_low
+            for skip in (
+                ".app/contents",
+                "language_server",
+                "agy-monitor",
+                "agy-hook",
+                "grep ",
+                "ps -axo",
+            )
+        ):
+            continue
+
+        is_agy = (
+            comm_base in ("antigravity", "agy", "antigravity-cli")
+            or "/antigravity-cli/" in args_low
+        )
+        # Skip wrapper bash script if child binary is already running
+        if is_agy and comm_base in ("bash", "sh", "zsh"):
+            continue
+
+        if is_agy:
+            procs[pid] = {
+                "pid": pid,
+                "ppid": ppid,
+                "etime": etime,
+                "args": args,
+                "cwd": "",
+            }
+
+    if procs:
+        pid_list = ",".join(str(p) for p in procs)
+        try:
+            lsof_out = subprocess.check_output(
+                ["lsof", "-a", "-p", pid_list, "-d", "cwd", "-Fn"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            )
+            cur_pid = None
+            for line in lsof_out.splitlines():
+                if line.startswith("p"):
+                    try:
+                        cur_pid = int(line[1:])
+                    except ValueError:
+                        cur_pid = None
+                elif line.startswith("n") and cur_pid in procs:
+                    procs[cur_pid]["cwd"] = line[1:]
+        except Exception:
+            pass
+
+    return procs
+
+
+APPROVAL_MARKERS = (
+    "do you want to proceed?",
+    "yes, accept this change",
+    "yes, and always allow",
+    "no, and always deny",
+    "no, and tell ",
+    "allow once",
+    "nothing has been written to your file yet.",
+    "yes, allow",
+    "always allow",
+    "run outside sandbox",
+)
+
+QUESTION_UI_MARKERS = (
+    "answer question",
+    "type your own",
+    "type your answer",
+    "custom answer",
+    "enter to submit",
+    "space to toggle",
+    "select an option",
+    "other (type",
+)
+
+
+SIGN_OFF_RE = re.compile(
+    r"\b(anything else|how (?:can|may) i help|let me know|need anything|other questions|what would you like to (?:work on|do next))\b",
+    re.IGNORECASE,
+)
+
+
+def find_prompt_box_top_rule(lines: list[str]) -> int | None:
+    """Return index of top horizontal rule of agy's ──── / > / ──── input box, or None if replaced by a modal."""
+    n = len(lines)
+    bottom_rule = None
+    for i in range(n - 1, max(-1, n - 4), -1):
+        s = lines[i].strip()
+        if "────────" in s or "━━━━━━━━" in s:
+            bottom_rule = i
+            break
+    if bottom_rule is None or bottom_rule < 2:
+        return None
+    saw_prompt = False
+    for i in range(bottom_rule - 1, max(-1, bottom_rule - 7), -1):
+        s = lines[i].strip()
+        if "────────" in s or "━━━━━━━━" in s:
+            return i if saw_prompt else None
+        if s.startswith(">"):
+            saw_prompt = True
+    return None
+
+
+def inspect_pane_screen(pane_id: str | None) -> tuple[str | None, str, str]:
+    """Inspect live WezTerm pane text using agy's prompt-box structure.
+
+    - No ──── / > / ──── prompt box at bottom -> approval or ask_question overlay is active
+    - Prompt box present + 'esc to cancel'    -> actively working (never false-triggers on chat text)
+    - Prompt box present + idle               -> idle, unless last assistant line ends with a real '?'
+    """
+    if not pane_id or not os.path.exists(WEZTERM_BIN):
+        return None, "", ""
+    try:
+        text = subprocess.check_output(
+            [WEZTERM_BIN, "cli", "get-text", "--pane-id", str(pane_id)],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        )
+    except Exception:
+        return None, "", ""
+
+    non_empty = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
+    if not non_empty:
+        return None, "", ""
+
+    footer_low = "\n".join(non_empty[-3:]).lower()
+    top_rule = find_prompt_box_top_rule(non_empty)
+
+    # Case 1: Normal ──── / > / ──── prompt box was replaced by an approval or ask_question overlay
+    if top_rule is None:
+        tail_low = "\n".join(non_empty[-14:]).lower()
+        for m in APPROVAL_MARKERS:
+            if m in tail_low:
+                return "waiting", "approval", "Waiting for your approval"
+        for m in QUESTION_UI_MARKERS:
+            if m in tail_low:
+                return "waiting", "answer", "Waiting for your answer"
+        if "1." in tail_low and "2." in tail_low:
+            if any(k in tail_low for k in ("allow", "deny", "approve", "reject", "proceed", "sandbox")):
+                return "waiting", "approval", "Waiting for your approval"
+            return "waiting", "answer", "Waiting for your answer"
+        if any(k in footer_low for k in ("enter to", "to select", "to confirm", "to submit", "y/n")):
+            if any(k in tail_low for k in ("allow", "deny", "approve", "reject", "proceed")):
+                return "waiting", "approval", "Waiting for your approval"
+            return "waiting", "answer", "Waiting for your answer"
+        if "esc to cancel" in footer_low:
+            return "active", "", ""
+        return None, "", ""
+
+    # Case 2: Normal prompt box IS present
+    if "esc to cancel" in footer_low:
+        return "active", "", ""
+
+    if top_rule > 0:
+        for i in range(top_rule - 1, max(-1, top_rule - 4), -1):
+            s = non_empty[i].strip()
+            if not s or s.startswith(("┃", ">", "●", "○", "▄", "▀", "❯", "")):
+                continue
+            if s.endswith("?") or re.search(r"\?\s*[\)\]]*$", s):
+                if not SIGN_OFF_RE.search(s):
+                    return "waiting", "answer", s[:100]
+            break
+
+    return "not_active", "", ""
+
+
+def get_wezterm_panes() -> list[dict]:
+    if not os.path.exists(WEZTERM_BIN):
+        return []
+    try:
+        out = subprocess.check_output(
+            [WEZTERM_BIN, "cli", "list", "--format", "json"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+        panes = json.loads(out)
+        for p in panes:
+            p["cwd_path"] = parse_file_uri(p.get("cwd", ""))
+        return panes
+    except Exception:
+        return []
+
+
+def load_hook_states() -> list[dict]:
+    if not CACHE_DIR.exists():
+        return []
+    states = []
+    for f in CACHE_DIR.glob("*.json"):
+        if f.name.startswith("_") or ".tmp." in f.name:
+            continue
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            data["_file"] = str(f)
+            states.append(data)
+        except Exception:
+            continue
+    return states
+
+
+def format_age(ts: float | None, fallback: str = "") -> str:
+    if not ts:
+        return fallback
+    delta = max(0, int(time.time() - ts))
+    if delta < 60:
+        return f"{delta}s"
+    if delta < 3600:
+        return f"{delta // 60}m"
+    return f"{delta // 3600}h{(delta % 3600) // 60}m"
+
+
+def collect_sessions() -> list[dict]:
+    procs = get_running_agy_processes()
+    panes = get_wezterm_panes()
+    hook_states = load_hook_states()
+
+    pane_by_id = {str(p.get("pane_id")): p for p in panes}
+    # Map cwd -> list of wezterm panes running antigravity/agy
+    agy_panes_by_cwd: dict[str, list[dict]] = {}
+    for p in panes:
+        title = (p.get("title") or "").lower()
+        cwd_p = p.get("cwd_path", "")
+        if cwd_p and ("antigravity" in title or "agy" in title or "gemini" in title):
+            agy_panes_by_cwd.setdefault(cwd_p, []).append(p)
+
+    # Map tab_id -> 1-based tab index per window
+    tab_order: dict[tuple, int] = {}
+    seen_tabs_per_win: dict[int, list[int]] = {}
+    for p in panes:
+        wid = p.get("window_id", 0)
+        tid = p.get("tab_id", 0)
+        lst = seen_tabs_per_win.setdefault(wid, [])
+        if tid not in lst:
+            lst.append(tid)
+        tab_order[(wid, tid)] = lst.index(tid) + 1
+
+    matched_pids: set[int] = set()
+    sessions: list[dict] = []
+    now = time.time()
+
+    # Sort hook states newest first so active conversation wins if a PID had multiple
+    hook_states.sort(key=lambda s: float(s.get("updated_at") or 0), reverse=True)
+
+    for st in hook_states:
+        pid = st.get("pid")
+        pane_id = str(st.get("wezterm_pane")) if st.get("wezterm_pane") is not None else None
+        alive = False
+
+        if pid and pid in procs:
+            alive = True
+            matched_pids.add(pid)
+        elif pid and pid_alive(pid):
+            alive = True
+            matched_pids.add(pid)
+        elif pane_id and pane_id in pane_by_id:
+            # Check if any unmatched agy process shares this pane's cwd
+            p_cwd = pane_by_id[pane_id].get("cwd_path", "")
+            for cand_pid, pinfo in procs.items():
+                if cand_pid not in matched_pids and pinfo["cwd"] and pinfo["cwd"] == p_cwd:
+                    pid = cand_pid
+                    matched_pids.add(cand_pid)
+                    alive = True
+                    break
+
+        # Skip dead sessions older than 10 minutes
+        updated_at = float(st.get("updated_at") or 0)
+        if not alive and (now - updated_at) > 600:
+            continue
+
+        cwd = st.get("cwd") or (procs[pid]["cwd"] if pid in procs else "")
+        project = st.get("project") or (Path(cwd).name if cwd else "unknown")
+
+        pane_info = pane_by_id.get(pane_id) if pane_id else None
+        if not pane_info and cwd in agy_panes_by_cwd:
+            pane_info = agy_panes_by_cwd[cwd][0]
+            pane_id = str(pane_info.get("pane_id"))
+
+        tab_num = None
+        workspace = ""
+        if pane_info:
+            tab_num = tab_order.get((pane_info.get("window_id", 0), pane_info.get("tab_id", 0)))
+            workspace = pane_info.get("workspace") or ""
+
+        status = st.get("status", "ready") if alive else "exited"
+        detail = st.get("detail", "") if alive else "Session ended"
+        waiting_q = st.get("waiting_question", "") if alive else ""
+        waiting_reason = "answer" if status == "waiting" else ""
+
+        # Live WezTerm pane text check (catches approvals, ask_question, conversational ? immediately)
+        if alive and pane_id:
+            scr_st, scr_reason, scr_snip = inspect_pane_screen(pane_id)
+            if scr_st == "waiting":
+                status = "waiting"
+                waiting_reason = scr_reason or "answer"
+                detail = "Needs approval" if waiting_reason == "approval" else "Needs your answer"
+                if scr_snip:
+                    waiting_q = scr_snip
+            elif scr_st == "active" and status not in ("thinking", "working"):
+                status = "thinking"
+                waiting_reason = ""
+                detail = "Working..."
+            elif scr_st == "not_active" and status in ("thinking", "working", "waiting"):
+                status = "idle"
+                waiting_reason = ""
+                detail = "Waiting for input"
+                waiting_q = ""
+
+        sessions.append(
+            {
+                "id": st.get("conversation_id", str(pid)),
+                "pid": pid,
+                "alive": alive,
+                "project": project,
+                "cwd": cwd,
+                "status": status,
+                "waiting_reason": waiting_reason,
+                "detail": detail,
+                "last_prompt": waiting_q or st.get("last_prompt", ""),
+                "model": st.get("model", ""),
+                "updated_at": updated_at,
+                "turn_started_at": st.get("turn_started_at"),
+                "pane_id": pane_id,
+                "tab_num": tab_num,
+                "workspace": workspace,
+                "etime": procs[pid]["etime"] if pid in procs else "",
+                "file": st.get("_file"),
+            }
+        )
+
+    # Add any live agy processes that haven't triggered a hook yet
+    for pid, pinfo in procs.items():
+        if pid in matched_pids:
+            continue
+        cwd = pinfo.get("cwd") or ""
+        project = Path(cwd).name if cwd else f"pid:{pid}"
+        pane_info = agy_panes_by_cwd.get(cwd, [None])[0] if cwd else None
+        pane_id = str(pane_info.get("pane_id")) if pane_info else None
+        tab_num = (
+            tab_order.get((pane_info.get("window_id", 0), pane_info.get("tab_id", 0)))
+            if pane_info
+            else None
+        )
+        workspace = pane_info.get("workspace", "") if pane_info else ""
+        # Live pane check for sessions without hook files yet
+        st_init = "ready"
+        reason_init = ""
+        det_init = f"Up {pinfo['etime']}"
+        snip_init = ""
+        if pane_id:
+            scr_st, scr_reason, scr_snip = inspect_pane_screen(pane_id)
+            if scr_st == "waiting":
+                st_init = "waiting"
+                reason_init = scr_reason or "answer"
+                det_init = "Needs approval" if reason_init == "approval" else "Needs your answer"
+                snip_init = scr_snip
+            elif scr_st == "active":
+                st_init = "thinking"
+                det_init = "Working..."
+
+        sessions.append(
+            {
+                "id": f"pid-{pid}",
+                "pid": pid,
+                "alive": True,
+                "project": project,
+                "cwd": cwd,
+                "status": st_init,
+                "waiting_reason": reason_init,
+                "detail": det_init,
+                "last_prompt": snip_init,
+                "model": "",
+                "updated_at": now,
+                "turn_started_at": None,
+                "pane_id": pane_id,
+                "tab_num": tab_num,
+                "workspace": workspace,
+                "etime": pinfo["etime"],
+                "file": None,
+            }
+        )
+
+    # Order: waiting/error first (needs your attention!), then active, then idle/ready, then exited
+    priority = {"error": 0, "waiting": 1, "thinking": 2, "working": 3, "idle": 4, "ready": 5, "exited": 6}
+    sessions.sort(key=lambda s: (priority.get(s["status"], 9), -(s["updated_at"] or 0)))
+
+    # Write lightweight summary for WezTerm's tab colors and left AI status pill
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        alive_list = [s for s in sessions if s["alive"]]
+        active_list = [s for s in alive_list if s["status"] in ("thinking", "working")]
+        waiting_list = [s for s in alive_list if s["status"] == "waiting"]
+        error_list = [s for s in alive_list if s["status"] == "error"]
+        idle_list = [s for s in alive_list if s["status"] in ("idle", "ready")]
+
+        by_pane: dict[str, str] = {}
+        by_cwd: dict[str, str] = {}
+        for s in alive_list:
+            st = s["status"]
+            if s.get("pane_id"):
+                pk = str(s["pane_id"])
+                if pk not in by_pane or priority.get(st, 9) < priority.get(by_pane[pk], 9):
+                    by_pane[pk] = st
+            if s.get("cwd"):
+                ck = s["cwd"]
+                if ck not in by_cwd or priority.get(st, 9) < priority.get(by_cwd[ck], 9):
+                    by_cwd[ck] = st
+
+        summary = {
+            "total": len(alive_list),
+            "working": len(active_list),
+            "waiting": len(waiting_list),
+            "approval": sum(1 for s in waiting_list if s.get("waiting_reason") == "approval"),
+            "answer": sum(1 for s in waiting_list if s.get("waiting_reason") != "approval"),
+            "idle": len(idle_list),
+            "error": len(error_list),
+            "active_project": active_list[0]["project"] if active_list else None,
+            "active_status": active_list[0]["status"] if active_list else None,
+            "waiting_project": waiting_list[0]["project"] if waiting_list else None,
+            "waiting_reason": waiting_list[0].get("waiting_reason") if waiting_list else None,
+            "error_project": error_list[0]["project"] if error_list else None,
+            "idle_project": idle_list[0]["project"] if idle_list else None,
+            "idle_status": idle_list[0]["status"] if idle_list else None,
+            "by_pane": by_pane,
+            "by_cwd": by_cwd,
+            "updated_at": now,
+        }
+        tmp = SUMMARY_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(summary), encoding="utf-8")
+        os.replace(tmp, SUMMARY_FILE)
+    except Exception:
+        pass
+
+    return sessions
+
+
+def truncate(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text
+    if width <= 1:
+        return text[:width]
+    return text[: width - 1] + "…"
+
+
+def render(sessions: list[dict], selected: int, tick: int, once: bool = False) -> str:
+    cols, rows = shutil.get_terminal_size(fallback=(60, 14))
+    spin = SPINNER[tick % len(SPINNER)]
+
+    alive = [s for s in sessions if s["alive"]]
+    n_err = sum(1 for s in alive if s["status"] == "error")
+    n_app = sum(1 for s in alive if s["status"] == "waiting" and s.get("waiting_reason") == "approval")
+    n_ans = sum(1 for s in alive if s["status"] == "waiting" and s.get("waiting_reason") != "approval")
+    n_work = sum(1 for s in alive if s["status"] in ("thinking", "working"))
+    n_idle = sum(1 for s in alive if s["status"] in ("idle", "ready"))
+
+    lines: list[str] = []
+
+    # Header (same priority order, icons, colors, and terms as WezTerm pills)
+    counts = []
+    if n_err:
+        counts.append(f"{C_RED}{BOLD}✗ {n_err} error{RESET}")
+    if n_app:
+        counts.append(f"{C_YELLOW}{BOLD}󰂞 {n_app} approval{RESET}")
+    if n_ans:
+        counts.append(f"{C_YELLOW}{BOLD}󰂞 {n_ans} answer{RESET}")
+    if n_work:
+        counts.append(f"{C_PEACH}{spin} {n_work} working{RESET}")
+    if n_idle or not counts:
+        counts.append(f"{C_GREEN}✓ {n_idle} idle{RESET}")
+    badge_str = f" {C_OVER0}·{RESET} ".join(counts)
+    header_left = f"{BOLD}{C_MAUVE} 󰚩 ANTIGRAVITY{RESET}"
+    lines.append(f"{BG_HDR}{header_left}  {badge_str}\033[K{RESET}")
+    lines.append(f"{C_SURF2}{'─' * cols}{RESET}")
+
+    body_rows = max(1, rows - 3)
+
+    if not sessions:
+        lines.append("")
+        lines.append(f"  {C_OVER0}No running Antigravity sessions{RESET}")
+        lines.append(f"  {C_SUB0}Press {C_LAV}Ctrl+Shift+C{C_SUB0} or run {C_BLUE}agy{C_SUB0} to start{RESET}")
+    else:
+        two_line = body_rows >= len(sessions) * 2 and cols >= 38
+        row_h = 2 if two_line else 1
+        max_items = max(1, body_rows // row_h)
+
+        # Keep selected in view
+        start = 0
+        if selected >= max_items:
+            start = selected - max_items + 1
+        visible = sessions[start : start + max_items]
+
+        for idx, s in enumerate(visible, start=start):
+            is_sel = (idx == selected) and not once
+            row_bg = BG_SEL if is_sel else ""
+            status = s["status"]
+
+            if status == "waiting":
+                reason = s.get("waiting_reason") or "waiting"
+                icon, st_col = "󰂞", C_YELLOW
+                label = "APPROVAL" if reason == "approval" else "ANSWER"
+            elif status == "thinking":
+                icon, st_col, label = spin, C_PEACH, "THINKING"
+            elif status == "working":
+                icon, st_col, label = spin, C_PEACH, "WORKING"
+            elif status == "error":
+                icon, st_col, label = "✗", C_RED, "ERROR"
+            elif status == "idle":
+                icon, st_col, label = "✓", C_GREEN, "IDLE"
+            elif status == "ready":
+                icon, st_col, label = "○", C_GREEN, "READY"
+            else:
+                icon, st_col, label = "·", C_OVER0, "ENDED"
+
+            age_ts = s["turn_started_at"] if status in ("thinking", "working") else s["updated_at"]
+            age = format_age(age_ts, s.get("etime", ""))
+            tab_tag = f" T{s['tab_num']}" if s.get("tab_num") else ""
+
+            proj_max = max(10, min(20, cols // 3))
+            proj = truncate(s["project"], proj_max)
+            detail = s["detail"] or ""
+            # Compute remaining width for detail
+            prefix_len = 2 + 2 + len(proj) + len(tab_tag) + 2 + len(label) + 2 + len(age) + 1
+            detail_w = max(0, cols - prefix_len)
+            detail_str = truncate(detail, detail_w) if detail_w >= 6 else ""
+
+            pointer = f"{C_MAUVE}▸" if is_sel else " "
+            line1 = (
+                f"{row_bg}{pointer}{st_col}{icon}{RESET}{row_bg} "
+                f"{BOLD}{C_TEXT if s['alive'] else C_OVER0}{proj}{RESET}{row_bg}"
+                f"{C_OVER0}{tab_tag}{RESET}{row_bg}  "
+                f"{st_col}{BOLD}{label}{RESET}{row_bg}"
+            )
+            if detail_str:
+                line1 += f" {C_SUB0}{detail_str}{RESET}{row_bg}"
+            if age:
+                line1 += f" {C_OVER0}{age}{RESET}{row_bg}"
+            lines.append(f"{line1}\033[K{RESET}")
+
+            if two_line:
+                sub = s["last_prompt"] or s["cwd"] or ""
+                sub_trunc = truncate(sub, max(0, cols - 4))
+                lines.append(f"{row_bg}   {C_OVER0}{sub_trunc}\033[K{RESET}")
+
+    # Pad remaining lines to clear stale output
+    while len(lines) < rows - 1:
+        lines.append("\033[K")
+
+    # Footer
+    footer = f"{C_OVER0} ↑↓ select · ⏎ jump · c clear · r refresh · q quit{RESET}"
+    lines.append(f"{BG_HDR}{truncate(footer, cols + 20)}\033[K{RESET}")
+
+    return "\033[H" + "\n".join(lines[:rows])
+
+
+def clear_ended_sessions() -> None:
+    if not CACHE_DIR.exists():
+        return
+    procs = get_running_agy_processes()
+    for f in CACHE_DIR.glob("*.json"):
+        if f.name.startswith("_"):
+            continue
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            pid = data.get("pid")
+            if not (pid and (pid in procs or pid_alive(pid))):
+                f.unlink(missing_ok=True)
+        except Exception:
+            f.unlink(missing_ok=True)
+
+
+def jump_to_pane(session: dict) -> None:
+    pane_id = session.get("pane_id")
+    if not pane_id or not os.path.exists(WEZTERM_BIN):
+        return
+    try:
+        subprocess.run(
+            [WEZTERM_BIN, "cli", "activate-pane", "--pane-id", str(pane_id)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+    except Exception:
+        pass
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Live Antigravity session dashboard")
+    parser.add_argument("--once", action="store_true", help="Render once and exit")
+    args = parser.parse_args()
+
+    if args.once:
+        sessions = collect_sessions()
+        print(render(sessions, 0, 0, once=True))
+        return
+
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    running = True
+
+    def handle_sig(_signum, _frame):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGINT, handle_sig)
+    signal.signal(signal.SIGTERM, handle_sig)
+
+    try:
+        tty.setcbreak(fd)
+        sys.stdout.write("\033[?1049h\033[?25l\033[2J")
+        sys.stdout.flush()
+
+        sessions = collect_sessions()
+        last_poll = time.time()
+        script_path = os.path.abspath(__file__)
+        try:
+            script_mtime = os.path.getmtime(script_path)
+        except OSError:
+            script_mtime = 0.0
+        selected = 0
+        tick = 0
+
+        while running:
+            now = time.time()
+            # Auto-reload when agy-monitor.py is updated on disk
+            try:
+                if script_mtime and os.path.getmtime(script_path) != script_mtime:
+                    termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+                    sys.stdout.write("\033[?25h\033[?1049l")
+                    sys.stdout.flush()
+                    os.execv(sys.executable, [sys.executable, *sys.argv])
+            except OSError:
+                pass
+
+            if now - last_poll >= 0.6:
+                sessions = collect_sessions()
+                last_poll = now
+                if sessions:
+                    selected = max(0, min(selected, len(sessions) - 1))
+                else:
+                    selected = 0
+
+            sys.stdout.write(render(sessions, selected, tick))
+            sys.stdout.flush()
+            tick += 1
+
+            rlist, _, _ = select.select([sys.stdin], [], [], 0.25)
+            if rlist:
+                ch = os.read(fd, 8)
+                if ch in (b"q", b"Q", b"\x03"):
+                    break
+                elif ch in (b"j", b"\x1b[B"):
+                    if sessions:
+                        selected = (selected + 1) % len(sessions)
+                elif ch in (b"k", b"\x1b[A"):
+                    if sessions:
+                        selected = (selected - 1) % len(sessions)
+                elif ch in (b"\r", b"\n"):
+                    if sessions and 0 <= selected < len(sessions):
+                        jump_to_pane(sessions[selected])
+                elif ch in (b"r", b"R"):
+                    sessions = collect_sessions()
+                    last_poll = time.time()
+                elif ch in (b"c", b"C"):
+                    clear_ended_sessions()
+                    sessions = collect_sessions()
+                    last_poll = time.time()
+                    selected = 0
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
