@@ -36,6 +36,9 @@ local DEV_DIR = HOME .. "/dev"
 
 local last_probe_ts = 0
 local last_probe_cwd = ""
+
+-- Set to false to disable Python probe scripts (performance)
+local ENABLE_PROBE = true
 local live_agy = {
   total = 0,
   working = 0,
@@ -280,6 +283,10 @@ local function process_icon(proc_name)
     return "", P.blue
   elseif name == "ssh" then
     return "", P.red
+  elseif name == "opencode" or name == "oc" then
+    return "🤖", P.blue
+  elseif name == "claude" then
+    return "🧠", P.pink
   else
     return "", P.blue
   end
@@ -894,6 +901,17 @@ wezterm.on("update-status", function(window, pane)
     push_pill(left_cells, pill_bg, pill_fg, icon .. label, bold)
   end
 
+  -- Generic AI tool pill for OpenCode and Claude (when Antigravity is not active)
+  if not (agy and (agy.total or 0) > 0) then
+    local proc = basename(pane:get_foreground_process_name() or ""):lower()
+    local ptitle = (pane:get_title() or ""):lower()
+    if proc == "opencode" or proc == "oc" or ptitle:find("opencode", 1, true) then
+      push_pill(left_cells, P.blue, P.crust, "🤖 opencode", true)
+    elseif proc == "claude" or ptitle:find("claude", 1, true) then
+      push_pill(left_cells, P.pink, P.crust, "🧠 claude", true)
+    end
+  end
+
   local key_table = window:active_key_table()
   if key_table then
     local label = key_table:gsub("_mode$", ""):upper()
@@ -917,7 +935,9 @@ wezterm.on("update-status", function(window, pane)
   -- ---- RIGHT STATUS: Ports · Runtimes · CWD · Git · Battery · Clock ----
   local right_cells = {}
   local cwd = extract_cwd(pane)
-  maybe_refresh_probe(cwd)
+  if ENABLE_PROBE then
+    maybe_refresh_probe(cwd)
+  end
   local probe = read_json_file(PROBE_STATE_PATH)
 
   -- 1. Listening local dev ports
@@ -1044,6 +1064,51 @@ local function launch_agy_cockpit(window, pane)
   end
 end
 
+local function launch_claude_cockpit(window, pane)
+  local cwd = extract_cwd(pane)
+  local in_git = is_git_repo(cwd)
+
+  local top_right_opts = {
+    direction = "Right",
+    size = 0.40,
+    cwd = cwd,
+  }
+  if in_git then
+    top_right_opts.args = {
+      "/bin/zsh",
+      "-lc",
+      "/opt/homebrew/bin/lazygit; exec /bin/zsh -l",
+    }
+  end
+
+  local top_right = pane:split(top_right_opts)
+
+  top_right:split({
+    direction = "Bottom",
+    size = 0.35,
+    cwd = cwd,
+    args = {
+      "/bin/zsh",
+      "-lc",
+      "python3 " .. MONITOR_SCRIPT .. "; exec /bin/zsh -l",
+    },
+  })
+
+  -- Mark this tab as a 3-pane cockpit tab
+  local tab = window:active_tab()
+  if tab then
+    wezterm.GLOBAL["cockpit_tab_" .. tostring(tab:tab_id())] = true
+  end
+
+  -- Launch claude cleanly in the left pane (wipe prior viewport & scrollback)
+  pane:activate()
+  local fg_proc = basename(pane:get_foreground_process_name() or ""):lower()
+  if fg_proc == "zsh" or fg_proc == "bash" or fg_proc == "fish" or fg_proc == "sh" or fg_proc == "" then
+    window:perform_action(act.ClearScrollback("ScrollbackAndViewport"), pane)
+    pane:send_text("\x15 printf '\\033[2J\\033[3J\\033[H' && claude\r")
+  end
+end
+
 local function is_cockpit_tab(tab)
   if not tab then
     return false
@@ -1065,8 +1130,13 @@ local function is_cockpit_tab(tab)
       proc == "antigravity"
       or proc == "agy"
       or proc == "lazygit"
+      or proc == "claude"
+      or proc == "opencode"
+      or proc == "oc"
       or title:find("antigravity", 1, true)
       or title:find("agy-monitor", 1, true)
+      or title:find("claude", 1, true)
+      or title:find("opencode", 1, true)
     then
       return true
     end
@@ -1181,7 +1251,50 @@ config.quick_select_patterns = {
 -- ============================================================================
 config.keys = {
   -- 3-Pane Antigravity Cockpit (same tab) & Ctrl+W to close all 3 panes at once
-  { key = "C", mods = "CTRL|SHIFT", action = wezterm.action_callback(launch_agy_cockpit) },
+  { key = "A", mods = "CTRL|SHIFT", action = wezterm.action_callback(launch_agy_cockpit) },
+  -- 3-Pane OpenCode Cockpit (same tab): opencode + lazygit + monitor
+  { key = "O", mods = "CTRL|SHIFT", action = wezterm.action_callback(function(window, pane)
+    local cwd = extract_cwd(pane)
+    local in_git = is_git_repo(cwd)
+
+    local top_right_opts = {
+      direction = "Right",
+      size = 0.40,
+      cwd = cwd,
+    }
+    if in_git then
+      top_right_opts.args = {
+        "/bin/zsh",
+        "-lc",
+        "/opt/homebrew/bin/lazygit; exec /bin/zsh -l",
+      }
+    end
+
+    local top_right = pane:split(top_right_opts)
+
+    top_right:split({
+      direction = "Bottom",
+      size = 0.35,
+      cwd = cwd,
+      args = {
+        "/bin/zsh",
+        "-lc",
+        "python3 " .. MONITOR_SCRIPT .. "; exec /bin/zsh -l",
+      },
+    })
+
+    -- Mark this tab as a 3-pane cockpit tab
+    local tab = window:active_tab()
+    if tab then
+      wezterm.GLOBAL["cockpit_tab_" .. tostring(tab:tab_id())] = true
+    end
+
+    pane:activate()
+    window:perform_action(act.ClearScrollback("ScrollbackAndViewport"), pane)
+    pane:send_text("\x15 printf '\\033[2J\\033[3J\\033[H' && opencode\r")
+  end) },
+  -- 3-Pane Claude Cockpit (same tab): claude + lazygit + monitor
+  { key = "C", mods = "CTRL|SHIFT", action = wezterm.action_callback(launch_claude_cockpit) },
   { key = "w", mods = "CTRL", action = wezterm.action_callback(close_cockpit_or_send_ctrl_w) },
 
   -- Open standalone Antigravity Session Monitor in a bottom split
