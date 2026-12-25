@@ -28,7 +28,7 @@ local P = {
 }
 
 local HOME = wezterm.home_dir
-local MONITOR_SCRIPT = HOME .. "/.config/wezterm/scripts/agy-monitor.py"
+local MONITOR_SCRIPT = HOME .. "/.config/wezterm/scripts/ai-monitor.py"
 local PROBE_SCRIPT = HOME .. "/.config/wezterm/scripts/status-probe.py"
 local SUMMARY_PATH = HOME .. "/.cache/agy-sessions/_summary.json"
 local PROBE_STATE_PATH = HOME .. "/.cache/wezterm-status/state.json"
@@ -1134,7 +1134,7 @@ local function is_cockpit_tab(tab)
       or proc == "opencode"
       or proc == "oc"
       or title:find("antigravity", 1, true)
-      or title:find("agy-monitor", 1, true)
+      or title:find("ai-monitor", 1, true)
       or title:find("claude", 1, true)
       or title:find("opencode", 1, true)
     then

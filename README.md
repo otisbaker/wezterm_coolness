@@ -12,7 +12,7 @@ Installed into `~/.config/wezterm/`:
 | --- | --- |
 | `wezterm.lua` | Main WezTerm configuration: visuals, pill tab bar, dual bottom status bars, live in-memory Antigravity pane inspection, 3-pane cockpit launcher, fuzzy project switcher, quick-select/hyperlink rules, and keybindings. |
 | `scripts/agy-hook.py` | Antigravity CLI lifecycle hook handler (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`). Writes per-session JSON and `_summary.json` under `~/.cache/agy-sessions/` and sends macOS notifications when unfocused. |
-| `scripts/agy-monitor.py` | Interactive Catppuccin Frappé TUI dashboard for live Antigravity sessions. Combines `ps`/`lsof`, `wezterm cli`, and hook cache files; lets you jump straight to any session's pane. |
+| `scripts/ai-monitor.py` | Interactive Catppuccin Frappé TUI dashboard for live Antigravity sessions. Combines `ps`/`lsof`, `wezterm cli`, and hook cache files; lets you jump straight to any session's pane. |
 | `scripts/status-probe.py` | Non-blocking background telemetry probe writing atomic JSON to `~/.cache/wezterm-status/state.json`. Collects git status, listening local dev ports, and contextual runtime versions. |
 
 > All helper scripts use Python 3's standard library only (no third-party packages required).
@@ -25,8 +25,8 @@ Installed into `~/.config/wezterm/`:
 
 | Shortcut | Action | Details |
 | --- | --- | --- |
-| `Ctrl+Shift+C` | Launch 3-pane Antigravity Cockpit | Splits current tab into `agy` (left 60%), `lazygit` or shell (top-right 40%×65%), and `agy-monitor.py` (bottom-right 40%×35%). |
-| `Ctrl+Shift+M` | Open standalone Antigravity Monitor | Opens `agy-monitor.py` in a 30% bottom split. |
+| `Ctrl+Shift+C` | Launch 3-pane Antigravity Cockpit | Splits current tab into `agy` (left 60%), `lazygit` or shell (top-right 40%×65%), and `ai-monitor.py` (bottom-right 40%×35%). |
+| `Ctrl+Shift+M` | Open standalone Antigravity Monitor | Opens `ai-monitor.py` in a 30% bottom split. |
 | `Ctrl+W` | Smart cockpit close / send `Ctrl+W` | On a cockpit tab: closes the entire tab immediately (no confirmation). On normal tabs: passes `Ctrl+W` through to the shell. |
 | `Cmd+W` | Smart cockpit close / close pane | On a cockpit tab: closes the entire tab immediately (no confirmation). On normal tabs: closes the active pane (with confirmation). |
 | `Shift+Enter` | Insert newline (`\x1b\r`) | Useful for multi-line prompts inside `agy`. |
@@ -53,7 +53,7 @@ Installed into `~/.config/wezterm/`:
 | `Cmd+K` | Clear scrollback & viewport | Standard macOS clear. |
 | Left `Option` | Acts as `Alt` / `Meta` | Enables word movement/deletion (`Opt+B`, `Opt+F`, `Opt+Backspace`). Right `Option` keeps macOS composed characters. |
 
-### Inside the `agy-monitor.py` Dashboard
+### Inside the `ai-monitor.py` Dashboard
 
 | Key | Action |
 | --- | --- |
@@ -77,15 +77,15 @@ Pressing `Ctrl+Shift+C` transforms the active tab into a 3-pane workspace rooted
 │                                    │  or plain shell          │
 │       agy (Antigravity CLI)        │  (40% W × 65% H)         │
 │            (60% W)                 ├──────────────────────────┤
-│                                    │  agy-monitor.py          │
+│                                    │  ai-monitor.py          │
 │                                    │  (live session TUI)      │
 │                                    │  (40% W × 35% H)         │
 └────────────────────────────────────┴──────────────────────────┘
 ```
 
 - **Clean launch**: If the left pane is sitting at an interactive shell (`zsh`, `bash`, `fish`, `sh`), WezTerm wipes scrollback/viewport and starts `agy`.
-- **Smart git detection**: Runs `git rev-parse --is-inside-work-tree` to decide whether the top-right pane opens `/opt/homebrew/bin/lazygit` or a plain shell. Exiting `lazygit` or `agy-monitor.py` drops into a login `zsh` instead of closing the pane abruptly.
-- **One-shot teardown**: The tab ID is recorded in `wezterm.GLOBAL` (surviving config reloads) and also matched heuristically by running processes (`agy`, `lazygit`, `agy-monitor`), allowing `Ctrl+W` or `Cmd+W` to close all 3 panes at once without a confirmation prompt.
+- **Smart git detection**: Runs `git rev-parse --is-inside-work-tree` to decide whether the top-right pane opens `/opt/homebrew/bin/lazygit` or a plain shell. Exiting `lazygit` or `ai-monitor.py` drops into a login `zsh` instead of closing the pane abruptly.
+- **One-shot teardown**: The tab ID is recorded in `wezterm.GLOBAL` (surviving config reloads) and also matched heuristically by running processes (`agy`, `lazygit`, `ai-monitor`), allowing `Ctrl+W` or `Cmd+W` to close all 3 panes at once without a confirmation prompt.
 
 ### 2. Real-Time Antigravity Status Tracking & Notifications
 
@@ -101,8 +101,8 @@ Session state is tracked using a **two-layer hybrid system** so status transitio
    - Writes per-conversation state to `~/.cache/agy-sessions/<conversationId>.json` and aggregates live PIDs into `_summary.json`.
    - **macOS Notifications**: When WezTerm is not frontmost or the session's pane is not active, sends an `osascript` notification (`Glass` sound) on `ask_question`, assistant questions at turn end, errors, or completed turns lasting ≥ 5 seconds.
 
-2. **Live In-Memory Pane Inspection (`wezterm.lua` & `agy-monitor.py`)**
-   - Every 500ms in `update-status` (and every 0.6s in `agy-monitor.py`), pane text is inspected directly (`mux_pane:get_lines_as_text()` / `wezterm cli get-text`).
+2. **Live In-Memory Pane Inspection (`wezterm.lua` & `ai-monitor.py`)**
+   - Every 500ms in `update-status` (and every 0.6s in `ai-monitor.py`), pane text is inspected directly (`mux_pane:get_lines_as_text()` / `wezterm cli get-text`).
    - Checks whether `agy`'s standard `──── / > / ────` input box is rendered:
      - **Overlay active (no input box)**: Matches approval phrases (`do you want to proceed?`, `yes, allow`, `run outside sandbox`, etc.), question UI phrases (`answer question`, `enter to submit`, numbered `1.`/`2.` menus), or modal footers → immediately marks the session `waiting` (`approval` vs `answer`).
      - **Footer contains `esc to cancel`**: Marks session actively `thinking`/`working`.
@@ -120,7 +120,7 @@ Statuses are prioritized in order from most urgent to least urgent so multi-pane
 | 4 | `idle` / `ready` | Green (`#a6d189`) | `󰚩` / `✓` / `○` | Ready for your next prompt |
 | — | Non-AI tab | Blue (`#8caaee`, active) / Surface (`#414559`, inactive) | Process icon | Standard shell/tool tab (`nvim`, `lazygit`, `python`, `node`, `go`, `rust`, `docker`, `ssh`) |
 
-> `agy-monitor.py` also watches its own file modification timestamp and auto-reloads seamlessly via `os.execv` when edited on disk.
+> `ai-monitor.py` also watches its own file modification timestamp and auto-reloads seamlessly via `os.execv` when edited on disk.
 
 ### 3. Bottom Pill Tab Bar & Dual Status Bars
 
