@@ -85,6 +85,36 @@ def pid_alive(pid: int | None) -> bool:
         return False
 
 
+DIRECT_AI_TOOLS = {
+    "antigravity": "antigravity",
+    "agy": "antigravity",
+    "antigravity-cli": "antigravity",
+    "claude": "claude",
+    "opencode": "opencode",
+    "oc": "opencode",
+    ".opencode": "opencode",
+    "gemini": "gemini",
+}
+
+RUNTIME_COMMS = {"node", "bun", "deno", "python", "python3", "env"}
+
+
+def normalize_tool_from_token(token: str) -> str | None:
+    t = token.strip().lower()
+    if not t:
+        return None
+    base = os.path.basename(t)
+    if base in DIRECT_AI_TOOLS:
+        return DIRECT_AI_TOOLS[base]
+    if "@anthropic-ai/claude-code" in t or "/claude/versions/" in t:
+        return "claude"
+    if "@google/gemini-cli" in t:
+        return "gemini"
+    if "/antigravity-cli/" in t:
+        return "antigravity"
+    return None
+
+
 def get_running_ai_processes() -> dict[int, dict]:
     """Return {pid: {pid, ppid, etime, args, cwd, tool}} for running AI tool processes."""
     procs: dict[int, dict] = {}
@@ -97,8 +127,6 @@ def get_running_ai_processes() -> dict[int, dict]:
         )
     except Exception:
         return procs
-
-    AI_TOOLS = {"antigravity", "agy", "antigravity-cli", "claude", "opencode", "oc"}
 
     for line in out.splitlines():
         parts = line.strip().split(None, 4)
@@ -113,7 +141,9 @@ def get_running_ai_processes() -> dict[int, dict]:
         comm_base = os.path.basename(comm).lower()
         args_low = args.lower()
 
-        # Skip helper daemons, desktop app bundles, and our own scripts
+        # Skip helper daemons, desktop app bundles, shells, and our own scripts
+        if comm_base in ("bash", "sh", "zsh", "fish"):
+            continue
         if any(
             skip in args_low
             for skip in (
@@ -121,28 +151,31 @@ def get_running_ai_processes() -> dict[int, dict]:
                 "language_server",
                 "ai-monitor",
                 "agy-hook",
+                "status-probe",
                 "grep ",
                 "ps -axo",
             )
         ):
             continue
 
-        # Detect the AI tool type from comm or args
-        tool = None
-        if comm_base in AI_TOOLS:
-            tool = comm_base
-        elif "/claude" in args_low or "claude" in args_low:
-            tool = "claude"
-        elif "/opencode" in args_low or "opencode" in args_low:
-            tool = "opencode"
-        elif "/antigravity-cli/" in args_low or "antigravity" in args_low:
-            tool = "antigravity"
+        # Detect AI tool strictly from comm or runtime entry-point script (not arbitrary args/paths)
+        tool = DIRECT_AI_TOOLS.get(comm_base)
+        if not tool:
+            argv = args.split()
+            is_semver = bool(re.match(r"^\d+\.\d+", comm_base))
+            if is_semver and argv:
+                tool = normalize_tool_from_token(argv[0])
+            elif comm_base in RUNTIME_COMMS and len(argv) >= 2:
+                # Inspect argv[1] (or argv[2] when invoked via env) as the script path
+                candidates = argv[1:3] if comm_base == "env" else argv[1:2]
+                for cand in candidates:
+                    if cand.startswith("-"):
+                        continue
+                    tool = normalize_tool_from_token(cand)
+                    if tool:
+                        break
 
         if not tool:
-            continue
-
-        # Skip wrapper bash script if child binary is already running
-        if tool in ("antigravity", "agy", "antigravity-cli") and comm_base in ("bash", "sh", "zsh"):
             continue
 
         procs[pid] = {
@@ -180,11 +213,21 @@ def get_running_ai_processes() -> dict[int, dict]:
 
 APPROVAL_MARKERS = (
     "do you want to proceed?",
+    "do you want to create",
+    "do you want to make this edit",
+    "do you want to run",
     "yes, accept this change",
     "yes, and always allow",
+    "yes, and don't ask again",
     "no, and always deny",
     "no, and tell ",
     "allow once",
+    "allow always",
+    "allow for this session",
+    "permission required",
+    "waiting for user confirmation",
+    "action required",
+    "no, suggest changes",
     "nothing has been written to your file yet.",
     "yes, allow",
     "always allow",
@@ -195,11 +238,23 @@ QUESTION_UI_MARKERS = (
     "answer question",
     "type your own",
     "type your answer",
+    "type something.",
+    "chat about this",
     "custom answer",
     "enter to submit",
+    "enter to select",
     "space to toggle",
     "select an option",
     "other (type",
+)
+
+ACTIVE_MARKERS = (
+    "esc to cancel",
+    "esc to interrupt",
+    "esc interrupt",
+    "esc again to interrupt",
+    "ctrl+c to interrupt",
+    "ctrl+c to cancel",
 )
 
 
@@ -209,35 +264,83 @@ SIGN_OFF_RE = re.compile(
 )
 
 
+def has_braille_spinner(text: str) -> bool:
+    return any(0x2801 <= ord(ch) <= 0x28FF for ch in text)
+
+
+def is_hrule_line(s: str) -> bool:
+    return "────────" in s or "━━━━━━━━" in s or "════════" in s
+
+
+def is_prompt_input_line(s: str) -> bool:
+    if s.startswith((">", "❯")):
+        return True
+    if s.startswith(("│", "┃")):
+        inner = s[1:].lstrip()
+        if inner.startswith((">", "❯")):
+            return True
+    return False
+
+
 def find_prompt_box_top_rule(lines: list[str]) -> int | None:
-    """Return index of top horizontal rule of agy's ──── / > / ──── input box, or None if replaced by a modal."""
+    """Return index of top horizontal rule of a normal prompt box (agy/claude/gemini), or None if replaced by a modal."""
     n = len(lines)
     bottom_rule = None
-    for i in range(n - 1, max(-1, n - 4), -1):
+    for i in range(n - 1, max(-1, n - 5), -1):
         s = lines[i].strip()
-        if "────────" in s or "━━━━━━━━" in s:
+        if is_hrule_line(s):
             bottom_rule = i
             break
     if bottom_rule is None or bottom_rule < 2:
         return None
     saw_prompt = False
-    for i in range(bottom_rule - 1, max(-1, bottom_rule - 7), -1):
+    for i in range(bottom_rule - 1, max(-1, bottom_rule - 9), -1):
         s = lines[i].strip()
-        if "────────" in s or "━━━━━━━━" in s:
+        if is_hrule_line(s):
             return i if saw_prompt else None
-        if s.startswith(">"):
+        if is_prompt_input_line(s):
             saw_prompt = True
     return None
 
 
-def inspect_pane_screen(pane_id: str | None, tool: str | None = None) -> tuple[str | None, str, str]:
-    """Inspect live WezTerm pane text using agy's prompt-box structure.
+def inspect_opencode_screen(non_empty: list[str]) -> tuple[str | None, str, str]:
+    bottom_low = "\n".join(non_empty[-5:]).lower()
+    tail_low = "\n".join(non_empty[-14:]).lower()
 
-    - No ──── / > / ──── prompt box at bottom -> approval or ask_question overlay is active
-    - Prompt box present + 'esc to cancel'    -> actively working (never false-triggers on chat text)
-    - Prompt box present + idle               -> idle, unless last assistant line ends with a real '?'
-    - Claude/OpenCode panes without AGY box   -> active if pane has content
-    """
+    if (
+        "permission required" in tail_low
+        or "do you want to proceed?" in tail_low
+        or "run outside sandbox" in tail_low
+        or (
+            ("allow once" in tail_low or "allow always" in tail_low)
+            and any(k in tail_low for k in ("reject", "deny"))
+        )
+        or (
+            ("allow once" in tail_low or "allow always" in tail_low)
+            and any(k in bottom_low for k in ("enter", "esc"))
+        )
+    ):
+        return "waiting", "approval", "Waiting for your approval"
+
+    if any(m in tail_low for m in QUESTION_UI_MARKERS):
+        return "waiting", "answer", "Waiting for your answer"
+
+    if (
+        any(m in bottom_low for m in ACTIVE_MARKERS)
+        or any(k in bottom_low for k in ("generating...", "compacting...", "thinking...", "working...", "reasoning..."))
+        or has_braille_spinner(bottom_low)
+    ):
+        return "active", "", ""
+
+    return "not_active", "", ""
+
+
+def inspect_pane_screen(
+    pane_id: str | None,
+    tool: str | None = None,
+    pane_title: str = "",
+) -> tuple[str | None, str, str]:
+    """Inspect live WezTerm pane text & title across Antigravity, Claude, OpenCode & Gemini."""
     if not pane_id or not os.path.exists(WEZTERM_BIN):
         return None, "", ""
     try:
@@ -252,14 +355,27 @@ def inspect_pane_screen(pane_id: str | None, tool: str | None = None) -> tuple[s
 
     non_empty = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
     if not non_empty:
+        if tool == "gemini":
+            if "✋" in pane_title:
+                return "waiting", "approval", "Waiting for your approval"
+            if "✦" in pane_title:
+                return "active", "", ""
+            if "◇" in pane_title:
+                return "not_active", "", ""
+        elif tool == "claude" and has_braille_spinner(pane_title):
+            return "active", "", ""
         return None, "", ""
+
+    if tool == "opencode":
+        return inspect_opencode_screen(non_empty)
 
     footer_low = "\n".join(non_empty[-3:]).lower()
     top_rule = find_prompt_box_top_rule(non_empty)
 
-    # Case 1: Normal ──── / > / ──── prompt box was replaced by an approval or ask_question overlay
+    # Case 1: Normal prompt box was replaced by an approval or question overlay
     if top_rule is None:
         tail_low = "\n".join(non_empty[-14:]).lower()
+        bottom_low = "\n".join(non_empty[-5:]).lower()
         for m in APPROVAL_MARKERS:
             if m in tail_low:
                 return "waiting", "approval", "Waiting for your approval"
@@ -274,21 +390,34 @@ def inspect_pane_screen(pane_id: str | None, tool: str | None = None) -> tuple[s
             if any(k in tail_low for k in ("allow", "deny", "approve", "reject", "proceed")):
                 return "waiting", "approval", "Waiting for your approval"
             return "waiting", "answer", "Waiting for your answer"
-        if "esc to cancel" in footer_low:
+        if tool == "gemini" and "✋" in pane_title:
+            return "waiting", "approval", "Waiting for your approval"
+        if any(m in bottom_low for m in ACTIVE_MARKERS):
             return "active", "", ""
-        # Fallback for Claude/OpenCode panes without AGY prompt box
-        if tool in ("claude", "opencode") and non_empty:
+        if (tool == "gemini" and "✦" in pane_title) or (tool == "claude" and has_braille_spinner(pane_title)):
             return "active", "", ""
+        if (tool == "gemini" and "◇" in pane_title) or "? for shortcuts" in footer_low:
+            return "not_active", "", ""
         return None, "", ""
 
-    # Case 2: Normal prompt box IS present
-    if "esc to cancel" in footer_low:
+    # Case 2: Normal prompt box IS present (never false-trigger on old chat history above it)
+    above_lines = non_empty[max(0, top_rule - 3) : top_rule]
+    status_zone_low = "\n".join([footer_low, *(ln.lower() for ln in above_lines)])
+
+    if any(m in status_zone_low for m in ACTIVE_MARKERS):
+        return "active", "", ""
+    if tool == "gemini":
+        if "✋" in pane_title:
+            return "waiting", "approval", "Waiting for your approval"
+        if "✦" in pane_title:
+            return "active", "", ""
+    elif tool == "claude" and has_braille_spinner(pane_title):
         return "active", "", ""
 
     if top_rule > 0:
         for i in range(top_rule - 1, max(-1, top_rule - 4), -1):
             s = non_empty[i].strip()
-            if not s or s.startswith(("┃", ">", "●", "○", "▄", "▀", "❯", "")):
+            if not s or s.startswith(("┃", "│", ">", "●", "○", "▄", "▀", "❯", "", "╭", "╰", "─")):
                 continue
             if s.endswith("?") or re.search(r"\?\s*[\)\]]*$", s):
                 if not SIGN_OFF_RE.search(s):
@@ -343,18 +472,36 @@ def format_age(ts: float | None, fallback: str = "") -> str:
     return f"{delta // 3600}h{(delta % 3600) // 60}m"
 
 
+def detect_pane_title_tool(title: str) -> str | None:
+    low = (title or "").lower().strip()
+    if not low:
+        return None
+    if low == "antigravity" or "antigravity" in low or low == "agy":
+        return "antigravity"
+    if "opencode" in low or re.match(r"^oc\s*\|", low):
+        return "opencode"
+    if "claude" in low or "✳" in title or has_braille_spinner(title):
+        return "claude"
+    if "gemini" in low or any(g in title for g in ("◇", "✦", "✋")):
+        return "gemini"
+    return None
+
+
 def collect_sessions() -> list[dict]:
     procs = get_running_ai_processes()
     panes = get_wezterm_panes()
     hook_states = load_hook_states()
 
     pane_by_id = {str(p.get("pane_id")): p for p in panes}
-    # Map cwd -> list of wezterm panes running AI tools (antigravity, claude, opencode)
+    # Map (tool, cwd) and cwd -> list of wezterm panes running AI tools
+    ai_panes_by_tool_cwd: dict[tuple[str, str], list[dict]] = {}
     ai_panes_by_cwd: dict[str, list[dict]] = {}
     for p in panes:
-        title = (p.get("title") or "").lower()
-        cwd_p = p.get("cwd_path", "")
-        if cwd_p and any(t in title for t in ("antigravity", "agy", "claude", "opencode", "gemini")):
+        raw_title = p.get("title") or ""
+        cwd_p = p.get("cwd_path", "").rstrip("/")
+        ptool = detect_pane_title_tool(raw_title)
+        if cwd_p and ptool:
+            ai_panes_by_tool_cwd.setdefault((ptool, cwd_p), []).append(p)
             ai_panes_by_cwd.setdefault(cwd_p, []).append(p)
 
     # Map tab_id -> 1-based tab index per window
@@ -369,8 +516,23 @@ def collect_sessions() -> list[dict]:
         tab_order[(wid, tid)] = lst.index(tid) + 1
 
     matched_pids: set[int] = set()
+    used_pane_ids: set[str] = set()
     sessions: list[dict] = []
     now = time.time()
+
+    def pick_pane_for(tool: str, cwd_str: str) -> dict | None:
+        key_cwd = (cwd_str or "").rstrip("/")
+        if not key_cwd:
+            return None
+        for cand in ai_panes_by_tool_cwd.get((tool, key_cwd), []):
+            cid = str(cand.get("pane_id"))
+            if cid not in used_pane_ids:
+                return cand
+        for cand in ai_panes_by_cwd.get(key_cwd, []):
+            cid = str(cand.get("pane_id"))
+            if cid not in used_pane_ids:
+                return cand
+        return None
 
     # Sort hook states newest first so active conversation wins if a PID had multiple
     hook_states.sort(key=lambda s: float(s.get("updated_at") or 0), reverse=True)
@@ -380,17 +542,22 @@ def collect_sessions() -> list[dict]:
         pane_id = str(st.get("wezterm_pane")) if st.get("wezterm_pane") is not None else None
         alive = False
 
-        if pid and pid in procs:
+        if pid and pid in procs and procs[pid]["tool"] == "antigravity":
             alive = True
             matched_pids.add(pid)
-        elif pid and pid_alive(pid):
+        elif pid and pid_alive(pid) and (pid not in procs or procs[pid]["tool"] == "antigravity"):
             alive = True
             matched_pids.add(pid)
         elif pane_id and pane_id in pane_by_id:
-            # Check if any unmatched agy process shares this pane's cwd
-            p_cwd = pane_by_id[pane_id].get("cwd_path", "")
+            # Only match unmatched Antigravity processes sharing this pane's cwd
+            p_cwd = pane_by_id[pane_id].get("cwd_path", "").rstrip("/")
             for cand_pid, pinfo in procs.items():
-                if cand_pid not in matched_pids and pinfo["cwd"] and pinfo["cwd"] == p_cwd:
+                if (
+                    cand_pid not in matched_pids
+                    and pinfo["tool"] == "antigravity"
+                    and pinfo["cwd"]
+                    and pinfo["cwd"].rstrip("/") == p_cwd
+                ):
                     pid = cand_pid
                     matched_pids.add(cand_pid)
                     alive = True
@@ -404,16 +571,32 @@ def collect_sessions() -> list[dict]:
         cwd = st.get("cwd") or (procs[pid]["cwd"] if pid in procs else "")
         project = st.get("project") or (Path(cwd).name if cwd else "unknown")
 
+        # Guard against recycled WezTerm pane IDs: verify cached pane_id still belongs to Antigravity
         pane_info = pane_by_id.get(pane_id) if pane_id else None
-        if not pane_info and cwd in ai_panes_by_cwd:
-            pane_info = ai_panes_by_cwd[cwd][0]
-            pane_id = str(pane_info.get("pane_id"))
+        if pane_info:
+            ptool = detect_pane_title_tool(pane_info.get("title") or "")
+            pcwd = (pane_info.get("cwd_path") or "").rstrip("/")
+            if ptool != "antigravity" and (not cwd or pcwd != cwd.rstrip("/")):
+                pane_info = None
+                pane_id = None
+            elif ptool and ptool != "antigravity":
+                pane_info = None
+                pane_id = None
+
+        if not pane_info:
+            pane_info = pick_pane_for("antigravity", cwd)
+            pane_id = str(pane_info.get("pane_id")) if pane_info else None
+
+        if pane_id and alive:
+            used_pane_ids.add(pane_id)
 
         tab_num = None
         workspace = ""
+        pane_title = ""
         if pane_info:
             tab_num = tab_order.get((pane_info.get("window_id", 0), pane_info.get("tab_id", 0)))
             workspace = pane_info.get("workspace") or ""
+            pane_title = pane_info.get("title") or ""
 
         status = st.get("status", "ready") if alive else "exited"
         detail = st.get("detail", "") if alive else "Session ended"
@@ -422,8 +605,7 @@ def collect_sessions() -> list[dict]:
 
         # Live WezTerm pane text check (catches approvals, ask_question, conversational ? immediately)
         if alive and pane_id:
-            scr_tool = procs[pid]["tool"] if pid in procs else "antigravity"
-            scr_st, scr_reason, scr_snip = inspect_pane_screen(pane_id, scr_tool)
+            scr_st, scr_reason, scr_snip = inspect_pane_screen(pane_id, "antigravity", pane_title)
             if scr_st == "waiting":
                 status = "waiting"
                 waiting_reason = scr_reason or "answer"
@@ -445,7 +627,7 @@ def collect_sessions() -> list[dict]:
                 "id": st.get("conversation_id", str(pid)),
                 "pid": pid,
                 "alive": alive,
-                "tool": procs[pid]["tool"] if pid in procs else "antigravity",
+                "tool": "antigravity",
                 "project": project,
                 "cwd": cwd,
                 "status": status,
@@ -463,27 +645,32 @@ def collect_sessions() -> list[dict]:
             }
         )
 
-    # Add any live AI processes that haven't triggered a hook yet
+    # Add any live AI processes that haven't triggered a hook yet (Claude, OpenCode, Gemini, or fresh agy)
     for pid, pinfo in procs.items():
         if pid in matched_pids:
             continue
+        tool = pinfo["tool"]
         cwd = pinfo.get("cwd") or ""
         project = Path(cwd).name if cwd else f"pid:{pid}"
-        pane_info = ai_panes_by_cwd.get(cwd, [None])[0] if cwd else None
+        pane_info = pick_pane_for(tool, cwd)
         pane_id = str(pane_info.get("pane_id")) if pane_info else None
+        if pane_id:
+            used_pane_ids.add(pane_id)
         tab_num = (
             tab_order.get((pane_info.get("window_id", 0), pane_info.get("tab_id", 0)))
             if pane_info
             else None
         )
         workspace = pane_info.get("workspace", "") if pane_info else ""
-        # Live pane check for sessions without hook files yet
+        pane_title = pane_info.get("title", "") if pane_info else ""
+
+        # Live pane check for sessions without hook files
         st_init = "ready"
         reason_init = ""
         det_init = f"Up {pinfo['etime']}"
         snip_init = ""
         if pane_id:
-            scr_st, scr_reason, scr_snip = inspect_pane_screen(pane_id, pinfo["tool"])
+            scr_st, scr_reason, scr_snip = inspect_pane_screen(pane_id, tool, pane_title)
             if scr_st == "waiting":
                 st_init = "waiting"
                 reason_init = scr_reason or "answer"
@@ -492,13 +679,16 @@ def collect_sessions() -> list[dict]:
             elif scr_st == "active":
                 st_init = "thinking"
                 det_init = "Working..."
+            elif scr_st == "not_active":
+                st_init = "idle"
+                det_init = "Waiting for input"
 
         sessions.append(
             {
                 "id": f"pid-{pid}",
                 "pid": pid,
                 "alive": True,
-                "tool": pinfo["tool"],
+                "tool": tool,
                 "project": project,
                 "cwd": cwd,
                 "status": st_init,
@@ -520,7 +710,7 @@ def collect_sessions() -> list[dict]:
     priority = {"error": 0, "waiting": 1, "thinking": 2, "working": 3, "idle": 4, "ready": 5, "exited": 6}
     sessions.sort(key=lambda s: (priority.get(s["status"], 9), -(s["updated_at"] or 0)))
 
-    # Write lightweight summary for WezTerm's tab colors and left AI status pill
+    # Write lightweight summary (tagged with by_pane_tool so wezterm.lua never cross-contaminates tools)
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         alive_list = [s for s in sessions if s["alive"]]
@@ -530,14 +720,18 @@ def collect_sessions() -> list[dict]:
         idle_list = [s for s in alive_list if s["status"] in ("idle", "ready")]
 
         by_pane: dict[str, str] = {}
+        by_pane_tool: dict[str, str] = {}
         by_cwd: dict[str, str] = {}
         for s in alive_list:
             st = s["status"]
+            t = s.get("tool") or "antigravity"
             if s.get("pane_id"):
                 pk = str(s["pane_id"])
                 if pk not in by_pane or priority.get(st, 9) < priority.get(by_pane[pk], 9):
                     by_pane[pk] = st
-            if s.get("cwd"):
+                    by_pane_tool[pk] = t
+            # Keep by_cwd strictly Antigravity-only so agy hook lookup never mixes with other tools
+            if s.get("cwd") and t == "antigravity":
                 ck = s["cwd"]
                 if ck not in by_cwd or priority.get(st, 9) < priority.get(by_cwd[ck], 9):
                     by_cwd[ck] = st
@@ -558,6 +752,7 @@ def collect_sessions() -> list[dict]:
             "idle_project": idle_list[0]["project"] if idle_list else None,
             "idle_status": idle_list[0]["status"] if idle_list else None,
             "by_pane": by_pane,
+            "by_pane_tool": by_pane_tool,
             "by_cwd": by_cwd,
             "updated_at": now,
         }
@@ -654,8 +849,8 @@ def render(sessions: list[dict], selected: int, tick: int, once: bool = False) -
             age_ts = s["turn_started_at"] if status in ("thinking", "working") else s["updated_at"]
             age = format_age(age_ts, s.get("etime", ""))
             tab_tag = f" T{s['tab_num']}" if s.get("tab_num") else ""
-            tool_icon = {"antigravity": "󰚩", "claude": "🧠", "opencode": "🤖"}.get(s.get("tool", ""), "💬")
-            tool_icon_w = 2  # emoji approx width
+            tool_icon = {"antigravity": "󰚩", "claude": "🧠", "opencode": "🤖", "gemini": "✦"}.get(s.get("tool", ""), "💬")
+            tool_icon_w = 2 if s.get("tool") in ("claude", "opencode") else 1
 
             proj_max = max(10, min(20, cols // 3))
             proj = truncate(s["project"], proj_max)

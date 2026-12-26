@@ -39,7 +39,7 @@ local last_probe_cwd = ""
 
 -- Set to false to disable Python probe scripts (performance)
 local ENABLE_PROBE = true
-local live_agy = {
+local live_ai = {
   total = 0,
   working = 0,
   waiting = 0,
@@ -51,11 +51,16 @@ local live_agy = {
   by_tab = {},
   waiting_project = nil,
   waiting_reason = nil,
+  waiting_tool = nil,
   active_project = nil,
   active_status = nil,
+  active_tool = nil,
   error_project = nil,
+  error_tool = nil,
   idle_project = nil,
   idle_status = nil,
+  idle_tool = nil,
+  single_tool = nil,
 }
 
 -- ============================================================================
@@ -283,10 +288,12 @@ local function process_icon(proc_name)
     return "", P.blue
   elseif name == "ssh" then
     return "", P.red
-  elseif name == "opencode" or name == "oc" then
+  elseif name == "opencode" or name == "oc" or name == ".opencode" then
     return "🤖", P.blue
   elseif name == "claude" then
     return "🧠", P.pink
+  elseif name == "gemini" then
+    return "✦", P.sapphire
   else
     return "", P.blue
   end
@@ -351,7 +358,7 @@ local function runtime_color(name)
   return P.lavender
 end
 
-local AGY_PRIO = {
+local AI_PRIO = {
   error = 0,
   waiting = 1,
   thinking = 2,
@@ -359,6 +366,88 @@ local AGY_PRIO = {
   idle = 4,
   ready = 5,
 }
+
+local AI_TOOL_META = {
+  antigravity = { icon = "󰚩", color = P.mauve, label = "agy" },
+  claude      = { icon = "🧠", color = P.pink, label = "claude" },
+  opencode    = { icon = "🤖", color = P.blue, label = "opencode" },
+  gemini      = { icon = "✦", color = P.sapphire, label = "gemini" },
+}
+
+local function ai_tool_icon(tool)
+  local meta = tool and AI_TOOL_META[tool]
+  return meta and meta.icon or "󰚩"
+end
+
+local function has_braille_spinner(s)
+  if not s or s == "" then
+    return false
+  end
+  -- UTF-8 Braille Patterns U+2801..U+28FF: E2 A0 81 .. E2 A3 BF
+  local i = 1
+  local len = #s
+  while i <= len - 2 do
+    local b1, b2, b3 = s:byte(i, i + 2)
+    if b1 == 0xE2 and b2 >= 0xA0 and b2 <= 0xA3 and b3 >= 0x80 and b3 <= 0xBF then
+      if not (b2 == 0xA0 and b3 == 0x80) then
+        return true
+      end
+    end
+    i = i + 1
+  end
+  return false
+end
+
+-- Identify which AI CLI (if any) is actually running in a pane based on live process
+-- name and title. Never trusts stale summary.by_pane entries (pane IDs are recycled
+-- across WezTerm restarts) and never matches shells or unrelated tools by directory title.
+local function detect_pane_ai_tool(proc_name, pane_title)
+  local proc = basename(proc_name or ""):lower()
+  local ptitle = (pane_title or ""):lower()
+
+  if proc == "antigravity" or proc == "agy" or proc == "antigravity-cli" then
+    return "antigravity"
+  elseif proc == "claude" then
+    return "claude"
+  elseif proc == "opencode" or proc == "oc" or proc == ".opencode" then
+    return "opencode"
+  elseif proc == "gemini" then
+    return "gemini"
+  end
+
+  if ptitle == "antigravity" then
+    return "antigravity"
+  end
+
+  -- Only check title heuristics for JS runtimes, semver native binaries (Claude), or unknown proc
+  local is_semver = proc:match("^%d+%.%d+") ~= nil
+  local is_runtime = (proc == "" or proc == "node" or proc == "bun" or proc == "deno" or is_semver)
+  if not is_runtime then
+    return nil
+  end
+
+  if
+    ptitle == "claude"
+    or ptitle:find("claude code", 1, true)
+    or ptitle:find("✳", 1, true)
+    or (is_semver and (ptitle:find("claude", 1, true) or has_braille_spinner(pane_title)))
+    or (proc == "node" and has_braille_spinner(pane_title))
+  then
+    return "claude"
+  elseif ptitle == "opencode" or ptitle:match("^oc%s*|") or (proc == "" and ptitle:find("opencode", 1, true)) then
+    return "opencode"
+  elseif
+    ptitle == "gemini"
+    or ptitle:match("^gemini%s")
+    or ptitle:find("◇", 1, true)
+    or ptitle:find("✦", 1, true)
+    or ptitle:find("✋", 1, true)
+  then
+    return "gemini"
+  end
+
+  return nil
+end
 
 local function normalize_cwd_uri(cwd_uri)
   if not cwd_uri then
@@ -376,11 +465,21 @@ end
 
 local APPROVAL_MARKERS = {
   "do you want to proceed?",
+  "do you want to create",
+  "do you want to make this edit",
+  "do you want to run",
   "yes, accept this change",
   "yes, and always allow",
+  "yes, and don't ask again",
   "no, and always deny",
   "no, and tell ",
   "allow once",
+  "allow always",
+  "allow for this session",
+  "permission required",
+  "waiting for user confirmation",
+  "action required",
+  "no, suggest changes",
   "nothing has been written to your file yet.",
   "yes, allow",
   "always allow",
@@ -391,21 +490,69 @@ local QUESTION_UI_MARKERS = {
   "answer question",
   "type your own",
   "type your answer",
+  "type something.",
+  "chat about this",
   "custom answer",
   "enter to submit",
+  "enter to select",
   "space to toggle",
   "select an option",
   "other (type",
 }
 
+local ACTIVE_MARKERS = {
+  "esc to cancel",
+  "esc to interrupt",
+  "esc interrupt",
+  "esc again to interrupt",
+  "ctrl+c to interrupt",
+  "ctrl+c to cancel",
+}
+
+local function contains_any(text, markers)
+  for _, m in ipairs(markers) do
+    if text:find(m, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+local function is_hrule_line(s)
+  return s:find("────────", 1, true) ~= nil
+    or s:find("━━━━━━━━", 1, true) ~= nil
+    or s:find("════════", 1, true) ~= nil
+end
+
+local function is_prompt_input_line(s)
+  if s:sub(1, 1) == ">" or s:find("^❯") then
+    return true
+  end
+  -- Boxed prompt (Gemini CLI): │ > ... or │ ❯ ...
+  if s:find("^│") then
+    local inner = s:gsub("^│%s*", "")
+    if inner:sub(1, 1) == ">" or inner:find("^❯") then
+      return true
+    end
+  elseif s:find("^┃") then
+    local inner = s:gsub("^┃%s*", "")
+    if inner:sub(1, 1) == ">" or inner:find("^❯") then
+      return true
+    end
+  end
+  return false
+end
+
 local function find_prompt_box_top_rule(lines)
-  -- agy's normal input box is at the bottom: ──── / > ... / ──── / footer
+  -- Normal input box at bottom:
+  --   agy/claude: ──── / > or ❯ ... / ──── / footer
+  --   gemini:     ╭──── / │ > ... / ╰──── / footer
   -- Returns the index of the TOP horizontal rule if the prompt box is open, else nil.
   local n = #lines
   local bottom_rule = nil
-  for i = n, math.max(1, n - 3), -1 do
+  for i = n, math.max(1, n - 4), -1 do
     local s = lines[i]:match("^%s*(.-)%s*$")
-    if s:find("────────", 1, true) or s:find("━━━━━━━━", 1, true) then
+    if is_hrule_line(s) then
       bottom_rule = i
       break
     end
@@ -413,27 +560,86 @@ local function find_prompt_box_top_rule(lines)
   if not bottom_rule or bottom_rule < 3 then
     return nil
   end
-  -- Look above bottom_rule for '>' prompt line(s) followed by the top horizontal rule
   local saw_prompt = false
-  for i = bottom_rule - 1, math.max(1, bottom_rule - 6), -1 do
+  for i = bottom_rule - 1, math.max(1, bottom_rule - 8), -1 do
     local s = lines[i]:match("^%s*(.-)%s*$")
-    if s:find("────────", 1, true) or s:find("━━━━━━━━", 1, true) then
+    if is_hrule_line(s) then
       if saw_prompt then
         return i
       end
       return nil
-    elseif s:sub(1, 1) == ">" then
+    elseif is_prompt_input_line(s) then
       saw_prompt = true
     end
   end
   return nil
 end
 
-local function inspect_mux_pane_agy(mux_pane)
+local function inspect_opencode_screen(lines, footer_low)
+  local bottom_parts = {}
+  for i = math.max(1, #lines - 4), #lines do
+    table.insert(bottom_parts, lines[i]:lower())
+  end
+  local bottom_low = table.concat(bottom_parts, "\n")
+
+  local tail_parts = {}
+  for i = math.max(1, #lines - 13), #lines do
+    table.insert(tail_parts, lines[i]:lower())
+  end
+  local tail_low = table.concat(tail_parts, "\n")
+
+  -- Approval / permission overlay
+  if
+    tail_low:find("permission required", 1, true)
+    or tail_low:find("do you want to proceed?", 1, true)
+    or tail_low:find("run outside sandbox", 1, true)
+    or (
+      (tail_low:find("allow once", 1, true) or tail_low:find("allow always", 1, true))
+      and (tail_low:find("reject", 1, true) or tail_low:find("deny", 1, true) or bottom_low:find("enter", 1, true) or bottom_low:find("esc", 1, true))
+    )
+  then
+    return "waiting", "approval"
+  end
+
+  -- Question overlay
+  if contains_any(tail_low, QUESTION_UI_MARKERS) then
+    return "waiting", "answer"
+  end
+
+  -- Active generation / tool execution in OpenCode's bottom status strip
+  if
+    contains_any(bottom_low, ACTIVE_MARKERS)
+    or bottom_low:find("generating...", 1, true)
+    or bottom_low:find("compacting...", 1, true)
+    or bottom_low:find("thinking...", 1, true)
+    or bottom_low:find("working...", 1, true)
+    or bottom_low:find("reasoning...", 1, true)
+    or has_braille_spinner(bottom_low)
+  then
+    return "active", nil
+  end
+
+  -- Idle / ready
+  return "not_active", nil
+end
+
+local function inspect_mux_pane_ai(mux_pane, tool, raw_title)
+  local title = raw_title or ""
   local ok, text = pcall(function()
     return mux_pane:get_lines_as_text()
   end)
   if not ok or not text or text == "" then
+    if tool == "gemini" then
+      if title:find("✋", 1, true) then
+        return "waiting", "approval"
+      elseif title:find("✦", 1, true) then
+        return "active", nil
+      elseif title:find("◇", 1, true) then
+        return "not_active", nil
+      end
+    elseif tool == "claude" and has_braille_spinner(title) then
+      return "active", nil
+    end
     return nil, nil
   end
 
@@ -453,9 +659,13 @@ local function inspect_mux_pane_agy(mux_pane)
   end
   local footer_low = table.concat(footer_parts, "\n")
 
+  if tool == "opencode" then
+    return inspect_opencode_screen(lines, footer_low)
+  end
+
   local top_rule = find_prompt_box_top_rule(lines)
 
-  -- If normal ──── / > / ──── input box is NOT present, an approval or ask_question overlay is active
+  -- If normal prompt box is NOT present, an approval or question overlay may be active
   if not top_rule then
     local tail_parts = {}
     for i = math.max(1, #lines - 13), #lines do
@@ -463,20 +673,29 @@ local function inspect_mux_pane_agy(mux_pane)
     end
     local tail_low = table.concat(tail_parts, "\n")
 
-    for _, m in ipairs(APPROVAL_MARKERS) do
-      if tail_low:find(m, 1, true) then
-        return "waiting", "approval"
-      end
+    local bottom_parts = {}
+    for i = math.max(1, #lines - 4), #lines do
+      table.insert(bottom_parts, lines[i]:lower())
     end
-    for _, m in ipairs(QUESTION_UI_MARKERS) do
-      if tail_low:find(m, 1, true) then
-        return "waiting", "answer"
-      end
+    local bottom_low = table.concat(bottom_parts, "\n")
+
+    if contains_any(tail_low, APPROVAL_MARKERS) then
+      return "waiting", "approval"
+    end
+    if contains_any(tail_low, QUESTION_UI_MARKERS) then
+      return "waiting", "answer"
     end
 
-    -- Numbered choice menu (1. ... and 2. ...) without a '>' input box -> approval or question
+    -- Numbered choice menu (1. ... and 2. ...) without an input box -> approval or question
     if tail_low:find("1%.") and tail_low:find("2%.") then
-      if tail_low:find("allow", 1, true) or tail_low:find("deny", 1, true) or tail_low:find("approve", 1, true) or tail_low:find("proceed", 1, true) or tail_low:find("sandbox", 1, true) then
+      if
+        tail_low:find("allow", 1, true)
+        or tail_low:find("deny", 1, true)
+        or tail_low:find("approve", 1, true)
+        or tail_low:find("reject", 1, true)
+        or tail_low:find("proceed", 1, true)
+        or tail_low:find("sandbox", 1, true)
+      then
         return "waiting", "approval"
       end
       return "waiting", "answer"
@@ -488,20 +707,54 @@ local function inspect_mux_pane_agy(mux_pane)
       or footer_low:find("to submit", 1, true)
       or footer_low:find("y/n", 1, true)
     if has_modal_footer then
-      if tail_low:find("allow", 1, true) or tail_low:find("deny", 1, true) or tail_low:find("approve", 1, true) or tail_low:find("proceed", 1, true) then
+      if
+        tail_low:find("allow", 1, true)
+        or tail_low:find("deny", 1, true)
+        or tail_low:find("approve", 1, true)
+        or tail_low:find("reject", 1, true)
+        or tail_low:find("proceed", 1, true)
+      then
         return "waiting", "approval"
       end
       return "waiting", "answer"
     end
 
-    if footer_low:find("esc to cancel", 1, true) then
+    if tool == "gemini" and title:find("✋", 1, true) then
+      return "waiting", "approval"
+    end
+
+    if contains_any(bottom_low, ACTIVE_MARKERS) then
       return "active", nil
     end
+    if (tool == "gemini" and title:find("✦", 1, true)) or (tool == "claude" and has_braille_spinner(title)) then
+      return "active", nil
+    end
+    if (tool == "gemini" and title:find("◇", 1, true)) or footer_low:find("? for shortcuts", 1, true) then
+      return "not_active", nil
+    end
+
     return nil, nil
   end
 
-  -- Normal ──── / > / ──── input box IS present: never false-trigger on chat history above it
-  if footer_low:find("esc to cancel", 1, true) then
+  -- Normal prompt box IS present: never false-trigger on old chat history above it.
+  -- Check both footer (below box) and the 1-3 lines immediately above top_rule
+  -- (Claude Code & Gemini CLI render their active spinner + "esc to interrupt/cancel" right above the box).
+  local zone_parts = { footer_low }
+  for i = math.max(1, top_rule - 3), top_rule - 1 do
+    table.insert(zone_parts, lines[i]:lower())
+  end
+  local status_zone_low = table.concat(zone_parts, "\n")
+
+  if contains_any(status_zone_low, ACTIVE_MARKERS) then
+    return "active", nil
+  end
+  if tool == "gemini" then
+    if title:find("✋", 1, true) then
+      return "waiting", "approval"
+    elseif title:find("✦", 1, true) then
+      return "active", nil
+    end
+  elseif tool == "claude" and has_braille_spinner(title) then
     return "active", nil
   end
 
@@ -512,12 +765,16 @@ local function inspect_mux_pane_agy(mux_pane)
       local skip = (s == "")
         or s:sub(1, 1) == ">"
         or s:find("^┃")
+        or s:find("^│")
         or s:find("^●")
         or s:find("^○")
         or s:find("^▄")
         or s:find("^▀")
         or s:find("^❯")
         or s:find("^")
+        or s:find("^╭")
+        or s:find("^╰")
+        or s:find("^─")
       if not skip then
         if s:match("%?[%s%)%]]*$") then
           local low_s = s:lower()
@@ -539,15 +796,19 @@ local function inspect_mux_pane_agy(mux_pane)
   return "not_active", nil
 end
 
-local function refresh_live_agy(summary)
+local function refresh_live_ai(summary)
   local by_pane = {}
   local by_tab = {}
   local total, working, waiting, approval, answer, idle, err = 0, 0, 0, 0, 0, 0, 0
-  local waiting_project, waiting_reason = nil, nil
-  local active_project, active_status = nil, nil
-  local error_project, idle_project, idle_status = nil, nil, nil
+  local waiting_project, waiting_reason, waiting_tool = nil, nil, nil
+  local active_project, active_status, active_tool = nil, nil, nil
+  local error_project, error_tool = nil, nil
+  local idle_project, idle_status, idle_tool = nil, nil, nil
+  local single_tool = nil
+  local mixed_tools = false
 
   local sum_by_pane = (summary and summary.by_pane) or {}
+  local sum_by_pane_tool = (summary and summary.by_pane_tool) or {}
   local sum_by_cwd = (summary and summary.by_cwd) or {}
 
   for _, mux_win in ipairs(wezterm.mux.all_windows()) do
@@ -555,20 +816,42 @@ local function refresh_live_agy(summary)
       local tid = tostring(mux_tab:tab_id())
       for _, p in ipairs(mux_tab:panes()) do
         local pid_str = tostring(p:pane_id())
-        local proc = basename(p:get_foreground_process_name() or ""):lower()
-        local ptitle = (p:get_title() or ""):lower()
-        local is_agy = (proc == "antigravity" or proc == "agy" or ptitle == "antigravity")
-          or (sum_by_pane[pid_str] ~= nil)
+        local proc_name = p:get_foreground_process_name() or ""
+        local raw_title = p:get_title() or ""
+        -- Only treat a pane as an AI session if its live foreground process/title matches
+        -- a supported AI CLI. Never fall back to a stale summary's by_pane entry: WezTerm
+        -- pane IDs are recycled across restarts.
+        local tool = detect_pane_ai_tool(proc_name, raw_title)
 
-        if is_agy then
+        if tool then
+          if not single_tool then
+            single_tool = tool
+          elseif single_tool ~= tool then
+            mixed_tools = true
+          end
+
           local cwd = normalize_cwd_uri(p:get_current_working_dir())
           local proj = basename(cwd)
           if proj == "" then
-            proj = "agy"
+            proj = (AI_TOOL_META[tool] and AI_TOOL_META[tool].label) or tool
           end
 
-          local hook_st = sum_by_pane[pid_str] or sum_by_cwd[cwd] or sum_by_cwd[cwd .. "/"]
-          local scr_st, scr_reason = inspect_mux_pane_agy(p)
+          -- Only apply agy-hook.py summary state to confirmed Antigravity panes
+          -- (or matching tool entries if by_pane_tool is present).
+          local hook_st = nil
+          if tool == "antigravity" then
+            local sum_tool = sum_by_pane_tool[pid_str]
+            if not sum_tool or sum_tool == "antigravity" then
+              hook_st = sum_by_pane[pid_str]
+            end
+            if not hook_st then
+              hook_st = sum_by_cwd[cwd] or sum_by_cwd[cwd .. "/"]
+            end
+          elseif sum_by_pane_tool[pid_str] == tool then
+            hook_st = sum_by_pane[pid_str]
+          end
+
+          local scr_st, scr_reason = inspect_mux_pane_ai(p, tool, raw_title)
 
           local st = hook_st or "ready"
           local reason = nil
@@ -584,19 +867,24 @@ local function refresh_live_agy(summary)
           elseif scr_st == "not_active" then
             if st == "thinking" or st == "working" or st == "waiting" then
               st = "idle"
+            elseif not hook_st then
+              st = "idle"
             end
           end
 
-          by_pane[pid_str] = st
-          local cur_tab_st = by_tab[tid]
-          if not cur_tab_st or (AGY_PRIO[st] or 99) < (AGY_PRIO[cur_tab_st] or 99) then
-            by_tab[tid] = st
+          by_pane[pid_str] = { status = st, tool = tool }
+          local cur_tab = by_tab[tid]
+          if not cur_tab or (AI_PRIO[st] or 99) < (AI_PRIO[cur_tab.status] or 99) then
+            by_tab[tid] = { status = st, tool = tool }
           end
 
           total = total + 1
           if st == "error" then
             err = err + 1
-            error_project = error_project or proj
+            if not error_project then
+              error_project = proj
+              error_tool = tool
+            end
           elseif st == "waiting" then
             waiting = waiting + 1
             local r = reason or "answer"
@@ -608,18 +896,21 @@ local function refresh_live_agy(summary)
             if not waiting_project or (r == "approval" and waiting_reason ~= "approval") then
               waiting_project = proj
               waiting_reason = r
+              waiting_tool = tool
             end
           elseif st == "thinking" or st == "working" then
             working = working + 1
             if not active_project then
               active_project = proj
               active_status = st
+              active_tool = tool
             end
           else
             idle = idle + 1
             if not idle_project then
               idle_project = proj
               idle_status = st
+              idle_tool = tool
             end
           end
         end
@@ -627,7 +918,7 @@ local function refresh_live_agy(summary)
     end
   end
 
-  live_agy = {
+  live_ai = {
     total = total,
     working = working,
     waiting = waiting,
@@ -639,45 +930,62 @@ local function refresh_live_agy(summary)
     by_tab = by_tab,
     waiting_project = waiting_project,
     waiting_reason = waiting_reason,
+    waiting_tool = waiting_tool,
     active_project = active_project,
     active_status = active_status,
+    active_tool = active_tool,
     error_project = error_project,
+    error_tool = error_tool,
     idle_project = idle_project,
     idle_status = idle_status,
+    idle_tool = idle_tool,
+    single_tool = (not mixed_tools) and single_tool or nil,
   }
 end
 
-local function tab_agy_status(tab, summary)
-  -- Prefer real-time in-memory WezTerm pane inspection (instant approvals/questions)
+local function tab_ai_status(tab, summary)
+  -- Prefer real-time in-memory WezTerm pane inspection (all AI tools, instant approvals/questions)
   local tid = tostring(tab.tab_id)
-  if live_agy.by_tab and live_agy.by_tab[tid] then
-    return live_agy.by_tab[tid]
+  if live_ai.by_tab and live_ai.by_tab[tid] then
+    return live_ai.by_tab[tid].status, live_ai.by_tab[tid].tool
   end
 
-  if not summary then
-    return nil
-  end
-  local by_pane = summary.by_pane or {}
-  local by_cwd = summary.by_cwd or {}
-  local best = nil
+  local by_pane = (summary and summary.by_pane) or {}
+  local by_pane_tool = (summary and summary.by_pane_tool) or {}
+  local by_cwd = (summary and summary.by_cwd) or {}
+  local best_st = nil
+  local best_tool = nil
   local best_prio = 99
 
   for _, p in ipairs(tab.panes) do
-    local st = (live_agy.by_pane and live_agy.by_pane[tostring(p.pane_id)]) or by_pane[tostring(p.pane_id)]
-    if not st then
-      local proc = basename(p.foreground_process_name or ""):lower()
-      local ptitle = (p.title or ""):lower()
-      if proc == "antigravity" or proc == "agy" or ptitle == "antigravity" then
-        local c = normalize_cwd_uri(p.current_working_dir)
-        st = by_cwd[c] or by_cwd[c .. "/"] or "ready"
+    local pid_str = tostring(p.pane_id)
+    -- Always verify the live pane is actually an AI tool before reading any cached status
+    local tool = detect_pane_ai_tool(p.foreground_process_name, p.title)
+    if tool then
+      local live_entry = live_ai.by_pane and live_ai.by_pane[pid_str]
+      local st = live_entry and live_entry.status or nil
+      if not st and tool == "antigravity" then
+        local sum_tool = by_pane_tool[pid_str]
+        if not sum_tool or sum_tool == "antigravity" then
+          st = by_pane[pid_str]
+        end
+        if not st then
+          local c = normalize_cwd_uri(p.current_working_dir)
+          st = by_cwd[c] or by_cwd[c .. "/"]
+        end
+      elseif not st and by_pane_tool[pid_str] == tool then
+        st = by_pane[pid_str]
+      end
+      st = st or "ready"
+
+      if (AI_PRIO[st] or 99) < best_prio then
+        best_st = st
+        best_tool = tool
+        best_prio = AI_PRIO[st] or 99
       end
     end
-    if st and (AGY_PRIO[st] or 99) < best_prio then
-      best = st
-      best_prio = AGY_PRIO[st] or 99
-    end
   end
-  return best
+  return best_st, best_tool
 end
 
 -- ============================================================================
@@ -710,7 +1018,7 @@ wezterm.on("format-tab-title", function(tab, _tabs, _panes, _cfg, hover, max_wid
   end
 
   local summary = read_agy_summary()
-  local ai_status = tab_agy_status(tab, summary)
+  local ai_status, ai_tool = tab_ai_status(tab, summary)
 
   local idx = tab.tab_index + 1
   local raw_label = string.format("%d %s%s", idx, title, zoomed)
@@ -740,7 +1048,7 @@ wezterm.on("format-tab-title", function(tab, _tabs, _panes, _cfg, hover, max_wid
     ic = P.crust
     bold = true
   elseif ai_status == "thinking" or ai_status == "working" then
-    icon = "󰚩"
+    icon = ai_tool_icon(ai_tool)
     if tab.is_active then
       bg = P.peach
       fg = P.crust
@@ -751,7 +1059,7 @@ wezterm.on("format-tab-title", function(tab, _tabs, _panes, _cfg, hover, max_wid
       ic = P.peach
     end
   elseif ai_status == "idle" or ai_status == "ready" then
-    icon = "󰚩"
+    icon = ai_tool_icon(ai_tool)
     if tab.is_active then
       bg = P.green
       fg = P.crust
@@ -825,23 +1133,25 @@ wezterm.on("update-status", function(window, pane)
     push_pill(left_cells, P.mauve, P.crust, "󱂬 " .. ws, true)
   end
 
-  -- Refresh real-time in-memory Antigravity pane statuses (approvals, questions, active)
+  -- Refresh real-time in-memory AI pane statuses across Antigravity, Claude, OpenCode & Gemini.
+  -- Do NOT fall back to a stale _summary.json when live_ai.total == 0, so closed sessions never
+  -- linger as ghost pills or override other tools.
   local summary = read_agy_summary()
-  refresh_live_agy(summary)
-  local agy = (live_agy.total > 0) and live_agy or summary
+  refresh_live_ai(summary)
+  local ai = live_ai
 
   -- AI Status Pill (positioned on the left before the tabs — unified names & colors)
-  if agy and (agy.total or 0) > 0 then
-    local working = agy.working or 0
-    local waiting = agy.waiting or 0
-    local approval = agy.approval or 0
-    local answer = agy.answer or 0
-    local idle = agy.idle or 0
-    local err = agy.error or 0
+  if ai and (ai.total or 0) > 0 then
+    local working = ai.working or 0
+    local waiting = ai.waiting or 0
+    local approval = ai.approval or 0
+    local answer = ai.answer or 0
+    local idle = ai.idle or 0
+    local err = ai.error or 0
     local pill_bg = "#405d4e"
     local pill_fg = P.green
     local bold = false
-    local icon = "󰚩 "
+    local icon = ai_tool_icon(ai.single_tool) .. " "
     local label = ""
 
     if err > 0 then
@@ -849,8 +1159,8 @@ wezterm.on("update-status", function(window, pane)
       pill_fg = P.crust
       bold = true
       icon = "✗ "
-      if err == 1 and agy.error_project then
-        label = wezterm.truncate_right(agy.error_project, 14) .. ": error"
+      if err == 1 and ai.error_project then
+        label = wezterm.truncate_right(ai.error_project, 14) .. ": error"
       else
         label = string.format("%d error", err)
       end
@@ -859,9 +1169,9 @@ wezterm.on("update-status", function(window, pane)
       pill_fg = P.crust
       bold = true
       icon = "󰂞 "
-      local reason = agy.waiting_reason or (approval > 0 and "approval" or "answer")
-      if waiting == 1 and working == 0 and agy.waiting_project then
-        label = wezterm.truncate_right(agy.waiting_project, 14) .. ": " .. reason
+      local reason = ai.waiting_reason or (approval > 0 and "approval" or "answer")
+      if waiting == 1 and working == 0 and ai.waiting_project then
+        label = wezterm.truncate_right(ai.waiting_project, 14) .. ": " .. reason
       else
         local w_parts = {}
         if approval > 0 then
@@ -878,12 +1188,13 @@ wezterm.on("update-status", function(window, pane)
         end
         label = table.concat(w_parts, " · ")
       end
-    elseif working == 1 and agy.active_project then
+    elseif working == 1 and ai.active_project then
       pill_bg = P.peach
       pill_fg = P.crust
       bold = true
-      local st = agy.active_status or "working"
-      label = wezterm.truncate_right(agy.active_project, 14) .. ": " .. st
+      icon = ai_tool_icon(ai.active_tool) .. " "
+      local st = ai.active_status or "working"
+      label = wezterm.truncate_right(ai.active_project, 14) .. ": " .. st
     elseif working > 1 then
       pill_bg = P.peach
       pill_fg = P.crust
@@ -891,25 +1202,15 @@ wezterm.on("update-status", function(window, pane)
       label = idle > 0
         and string.format("%d working · %d idle", working, idle)
         or string.format("%d working", working)
-    elseif idle == 1 and agy.idle_project then
-      local st = agy.idle_status or "idle"
-      label = wezterm.truncate_right(agy.idle_project, 14) .. ": " .. st
+    elseif idle == 1 and ai.idle_project then
+      icon = ai_tool_icon(ai.idle_tool) .. " "
+      local st = ai.idle_status or "idle"
+      label = wezterm.truncate_right(ai.idle_project, 14) .. ": " .. st
     else
       label = string.format("%d idle", idle)
     end
 
     push_pill(left_cells, pill_bg, pill_fg, icon .. label, bold)
-  end
-
-  -- Generic AI tool pill for OpenCode and Claude (when Antigravity is not active)
-  if not (agy and (agy.total or 0) > 0) then
-    local proc = basename(pane:get_foreground_process_name() or ""):lower()
-    local ptitle = (pane:get_title() or ""):lower()
-    if proc == "opencode" or proc == "oc" or ptitle:find("opencode", 1, true) then
-      push_pill(left_cells, P.blue, P.crust, "🤖 opencode", true)
-    elseif proc == "claude" or ptitle:find("claude", 1, true) then
-      push_pill(left_cells, P.pink, P.crust, "🧠 claude", true)
-    end
   end
 
   local key_table = window:active_key_table()
