@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -89,9 +90,10 @@ def is_wezterm_pane_focused(pane_id: str | None) -> bool:
     except Exception:
         return False
 
+    wezterm_bin = shutil.which("wezterm") or "/opt/homebrew/bin/wezterm"
     try:
         raw = subprocess.check_output(
-            ["/opt/homebrew/bin/wezterm", "cli", "list", "--format", "json"],
+            [wezterm_bin, "cli", "list", "--format", "json"],
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=1.5,

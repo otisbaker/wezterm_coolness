@@ -28,14 +28,17 @@ local P = {
 }
 
 local HOME = wezterm.home_dir
-local MONITOR_SCRIPT = HOME .. "/.config/wezterm/scripts/ai-monitor.py"
-local PROBE_SCRIPT = HOME .. "/.config/wezterm/scripts/status-probe.py"
+local SCRIPTS_DIR = wezterm.config_dir .. "/scripts"
+local MONITOR_SCRIPT = SCRIPTS_DIR .. "/ai-monitor.py"
+local PROBE_SCRIPT = SCRIPTS_DIR .. "/status-probe.py"
 local SUMMARY_PATH = HOME .. "/.cache/agy-sessions/_summary.json"
-local PROBE_STATE_PATH = HOME .. "/.cache/wezterm-status/state.json"
+local AI_HOOK_DIR = HOME .. "/.cache/wezterm-ai"
+local PROBE_CACHE_DIR = HOME .. "/.cache/wezterm-status"
 local DEV_DIR = HOME .. "/dev"
 
-local last_probe_ts = 0
-local last_probe_cwd = ""
+local last_probe_by_win = {}
+local last_ai_refresh_ts = 0
+local cached_agy_summary = nil
 
 -- Set to false to disable Python probe scripts (performance)
 local ENABLE_PROBE = true
@@ -61,6 +64,10 @@ local live_ai = {
   idle_status = nil,
   idle_tool = nil,
   single_tool = nil,
+}
+
+config.set_environment_variables = {
+  PATH = "/opt/homebrew/bin:/usr/local/bin:" .. (os.getenv("PATH") or "/usr/bin:/bin"),
 }
 
 -- ============================================================================
@@ -110,7 +117,7 @@ config.send_composed_key_when_left_alt_is_pressed = false
 config.send_composed_key_when_right_alt_is_pressed = true
 
 -- Tab Bar Styling
-config.status_update_interval = 500
+config.status_update_interval = 1000
 config.use_fancy_tab_bar = false
 config.tab_bar_at_bottom = true
 config.tab_max_width = 44
@@ -328,17 +335,23 @@ local function read_agy_summary()
   return data
 end
 
-local function maybe_refresh_probe(cwd)
+local function probe_state_path(win_id)
+  return PROBE_CACHE_DIR .. "/state-win-" .. tostring(win_id) .. ".json"
+end
+
+local function maybe_refresh_probe(win_id, cwd)
   local now = os.time()
-  if cwd ~= last_probe_cwd or (now - last_probe_ts) >= 4 then
-    last_probe_ts = now
-    last_probe_cwd = cwd
+  local key = tostring(win_id)
+  local entry = last_probe_by_win[key]
+  if not entry or entry.cwd ~= cwd or (now - entry.ts) >= 4 then
+    last_probe_by_win[key] = { ts = now, cwd = cwd }
     wezterm.background_child_process({
       "/usr/bin/env",
       "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
       "python3",
       PROBE_SCRIPT,
       cwd,
+      probe_state_path(win_id),
     })
   end
 end
@@ -363,6 +376,7 @@ local AI_PRIO = {
   waiting = 1,
   thinking = 2,
   working = 3,
+  compacting = 3,
   idle = 4,
   ready = 5,
 }
@@ -796,9 +810,39 @@ local function inspect_mux_pane_ai(mux_pane, tool, raw_title)
   return "not_active", nil
 end
 
+local function read_pane_hook_state(pane_id, expected_tool)
+  if expected_tool ~= "claude" and expected_tool ~= "gemini" then
+    return nil, nil
+  end
+  local data = read_json_file(AI_HOOK_DIR .. "/" .. tostring(pane_id) .. ".json")
+  if not data or data.tool ~= expected_tool then
+    return nil, nil
+  end
+  if data.updated_at and (os.time() - data.updated_at) > 3600 then
+    return nil, nil
+  end
+  local s = tostring(data.state or ""):lower()
+  if s == "permission" then
+    return "waiting", "approval"
+  elseif s == "question" then
+    return "waiting", "answer"
+  elseif s == "error" then
+    return "error", nil
+  elseif s == "compacting" then
+    return "compacting", nil
+  elseif s == "working" then
+    return "working", nil
+  elseif s == "idle" then
+    return "idle", nil
+  end
+  return nil, nil
+end
+
 local function refresh_live_ai(summary)
   local by_pane = {}
   local by_tab = {}
+  local alive_tabs = {}
+  local alive_wins = {}
   local total, working, waiting, approval, answer, idle, err = 0, 0, 0, 0, 0, 0, 0
   local waiting_project, waiting_reason, waiting_tool = nil, nil, nil
   local active_project, active_status, active_tool = nil, nil, nil
@@ -812,8 +856,10 @@ local function refresh_live_ai(summary)
   local sum_by_cwd = (summary and summary.by_cwd) or {}
 
   for _, mux_win in ipairs(wezterm.mux.all_windows()) do
+    alive_wins[tostring(mux_win:window_id())] = true
     for _, mux_tab in ipairs(mux_win:tabs()) do
       local tid = tostring(mux_tab:tab_id())
+      alive_tabs[tid] = true
       for _, p in ipairs(mux_tab:panes()) do
         local pid_str = tostring(p:pane_id())
         local proc_name = p:get_foreground_process_name() or ""
@@ -836,39 +882,48 @@ local function refresh_live_ai(summary)
             proj = (AI_TOOL_META[tool] and AI_TOOL_META[tool].label) or tool
           end
 
-          -- Only apply agy-hook.py summary state to confirmed Antigravity panes
-          -- (or matching tool entries if by_pane_tool is present).
-          local hook_st = nil
-          if tool == "antigravity" then
-            local sum_tool = sum_by_pane_tool[pid_str]
-            if not sum_tool or sum_tool == "antigravity" then
+          local st = nil
+          local reason = nil
+
+          -- Prefer explicit per-pane hook state for Claude Code / Gemini CLI
+          local pane_hook_st, pane_hook_reason = read_pane_hook_state(pid_str, tool)
+          if pane_hook_st then
+            st = pane_hook_st
+            reason = pane_hook_reason
+          else
+            -- Only apply agy-hook.py summary state to confirmed Antigravity panes
+            -- (or matching tool entries if by_pane_tool is present).
+            local hook_st = nil
+            if tool == "antigravity" then
+              local sum_tool = sum_by_pane_tool[pid_str]
+              if not sum_tool or sum_tool == "antigravity" then
+                hook_st = sum_by_pane[pid_str]
+              end
+              if not hook_st then
+                hook_st = sum_by_cwd[cwd] or sum_by_cwd[cwd .. "/"]
+              end
+            elseif sum_by_pane_tool[pid_str] == tool then
               hook_st = sum_by_pane[pid_str]
             end
-            if not hook_st then
-              hook_st = sum_by_cwd[cwd] or sum_by_cwd[cwd .. "/"]
-            end
-          elseif sum_by_pane_tool[pid_str] == tool then
-            hook_st = sum_by_pane[pid_str]
-          end
 
-          local scr_st, scr_reason = inspect_mux_pane_ai(p, tool, raw_title)
+            local scr_st, scr_reason = inspect_mux_pane_ai(p, tool, raw_title)
 
-          local st = hook_st or "ready"
-          local reason = nil
-          if scr_st == "waiting" then
-            st = "waiting"
-            reason = scr_reason or "answer"
-          elseif hook_st == "error" then
-            st = "error"
-          elseif scr_st == "active" then
-            if st ~= "thinking" and st ~= "working" then
-              st = "thinking"
-            end
-          elseif scr_st == "not_active" then
-            if st == "thinking" or st == "working" or st == "waiting" then
-              st = "idle"
-            elseif not hook_st then
-              st = "idle"
+            st = hook_st or "ready"
+            if scr_st == "waiting" then
+              st = "waiting"
+              reason = scr_reason or "answer"
+            elseif hook_st == "error" then
+              st = "error"
+            elseif scr_st == "active" then
+              if st ~= "thinking" and st ~= "working" and st ~= "compacting" then
+                st = "thinking"
+              end
+            elseif scr_st == "not_active" then
+              if st == "thinking" or st == "working" or st == "compacting" or st == "waiting" then
+                st = "idle"
+              elseif not hook_st then
+                st = "idle"
+              end
             end
           end
 
@@ -898,7 +953,7 @@ local function refresh_live_ai(summary)
               waiting_reason = r
               waiting_tool = tool
             end
-          elseif st == "thinking" or st == "working" then
+          elseif st == "thinking" or st == "working" or st == "compacting" then
             working = working + 1
             if not active_project then
               active_project = proj
@@ -915,6 +970,27 @@ local function refresh_live_ai(summary)
           end
         end
       end
+    end
+  end
+
+  -- Prune stale cockpit markers for tabs that no longer exist
+  local stale_cockpit_keys = {}
+  for k, _ in pairs(wezterm.GLOBAL) do
+    if type(k) == "string" then
+      local tid = k:match("^cockpit_tab_(%d+)$")
+      if tid and not alive_tabs[tid] then
+        table.insert(stale_cockpit_keys, k)
+      end
+    end
+  end
+  for _, k in ipairs(stale_cockpit_keys) do
+    wezterm.GLOBAL[k] = nil
+  end
+
+  -- Prune probe throttle entries for closed windows
+  for wid, _ in pairs(last_probe_by_win) do
+    if not alive_wins[wid] then
+      last_probe_by_win[wid] = nil
     end
   end
 
@@ -1017,13 +1093,11 @@ wezterm.on("format-tab-title", function(tab, _tabs, _panes, _cfg, hover, max_wid
     end
   end
 
-  local summary = read_agy_summary()
-  local ai_status, ai_tool = tab_ai_status(tab, summary)
+  local ai_status, ai_tool = tab_ai_status(tab, cached_agy_summary)
 
   local idx = tab.tab_index + 1
   local raw_label = string.format("%d %s%s", idx, title, zoomed)
-  -- Don't let a small pre-format max_width chop short tab names like "dev"
-  local avail = math.min(28, math.max(18, max_width - 5))
+  local avail = math.max(1, math.min(28, max_width - 5))
   local label = raw_label
   local col_w = wezterm.column_width and wezterm.column_width(raw_label) or #raw_label
   if col_w > avail then
@@ -1047,7 +1121,7 @@ wezterm.on("format-tab-title", function(tab, _tabs, _panes, _cfg, hover, max_wid
     fg = P.crust
     ic = P.crust
     bold = true
-  elseif ai_status == "thinking" or ai_status == "working" then
+  elseif ai_status == "thinking" or ai_status == "working" or ai_status == "compacting" then
     icon = ai_tool_icon(ai_tool)
     if tab.is_active then
       bg = P.peach
@@ -1133,11 +1207,14 @@ wezterm.on("update-status", function(window, pane)
     push_pill(left_cells, P.mauve, P.crust, "󱂬 " .. ws, true)
   end
 
-  -- Refresh real-time in-memory AI pane statuses across Antigravity, Claude, OpenCode & Gemini.
-  -- Do NOT fall back to a stale _summary.json when live_ai.total == 0, so closed sessions never
-  -- linger as ghost pills or override other tools.
-  local summary = read_agy_summary()
-  refresh_live_ai(summary)
+  -- Refresh real-time AI pane statuses across Antigravity, Claude, OpenCode & Gemini
+  -- at most once per tick across all windows.
+  local now_ts = os.time()
+  if now_ts > last_ai_refresh_ts then
+    last_ai_refresh_ts = now_ts
+    cached_agy_summary = read_agy_summary()
+    refresh_live_ai(cached_agy_summary)
+  end
   local ai = live_ai
 
   -- AI Status Pill (positioned on the left before the tabs — unified names & colors)
@@ -1235,11 +1312,12 @@ wezterm.on("update-status", function(window, pane)
 
   -- ---- RIGHT STATUS: Ports · Runtimes · CWD · Git · Battery · Clock ----
   local right_cells = {}
+  local win_id = window:window_id()
   local cwd = extract_cwd(pane)
   if ENABLE_PROBE then
-    maybe_refresh_probe(cwd)
+    maybe_refresh_probe(win_id, cwd)
   end
-  local probe = read_json_file(PROBE_STATE_PATH)
+  local probe = read_json_file(probe_state_path(win_id))
 
   -- 1. Listening local dev ports
   if probe and type(probe.ports) == "table" and #probe.ports > 0 then
@@ -1315,12 +1393,32 @@ wezterm.on("update-status", function(window, pane)
 end)
 
 -- ============================================================================
--- Ctrl+Shift+C: 3-Pane Antigravity Engineering Cockpit (Same Tab)
---   Left (~60%)         : agy (Antigravity CLI)
+-- 3-Pane AI Engineering Cockpit (Cmd+Shift+A -> a/c/o/m, Cmd+Shift+W to close)
+--   Left (~60%)         : AI CLI (agy / claude / opencode)
 --   Top-Right (~40%x65%): lazygit (if git repo) or plain shell
---   Bot-Right (~40%x35%): live Antigravity sessions & statuses dashboard
+--   Bot-Right (~40%x35%): live AI sessions & statuses dashboard
 -- ============================================================================
-local function launch_agy_cockpit(window, pane)
+local function shell_quote(s)
+  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
+local function launch_monitor_split(pane, size, cwd)
+  local opts = {
+    direction = "Bottom",
+    size = size or 0.30,
+    args = {
+      "/bin/zsh",
+      "-lc",
+      "python3 " .. shell_quote(MONITOR_SCRIPT) .. "; exec /bin/zsh -l",
+    },
+  }
+  if cwd then
+    opts.cwd = cwd
+  end
+  return pane:split(opts)
+end
+
+local function launch_cockpit(window, pane, cmd)
   local cwd = extract_cwd(pane)
   local in_git = is_git_repo(cwd)
 
@@ -1333,22 +1431,12 @@ local function launch_agy_cockpit(window, pane)
     top_right_opts.args = {
       "/bin/zsh",
       "-lc",
-      "/opt/homebrew/bin/lazygit; exec /bin/zsh -l",
+      "lazygit; exec /bin/zsh -l",
     }
   end
 
   local top_right = pane:split(top_right_opts)
-
-  top_right:split({
-    direction = "Bottom",
-    size = 0.35,
-    cwd = cwd,
-    args = {
-      "/bin/zsh",
-      "-lc",
-      "python3 " .. MONITOR_SCRIPT .. "; exec /bin/zsh -l",
-    },
-  })
+  launch_monitor_split(top_right, 0.35, cwd)
 
   -- Mark this tab as a 3-pane cockpit tab (persists across config reloads)
   local tab = window:active_tab()
@@ -1356,57 +1444,12 @@ local function launch_agy_cockpit(window, pane)
     wezterm.GLOBAL["cockpit_tab_" .. tostring(tab:tab_id())] = true
   end
 
-  -- Launch agy cleanly in the left pane (wipe prior viewport & scrollback)
+  -- Launch the AI CLI cleanly in the left pane only when sitting at a shell prompt
   pane:activate()
   local fg_proc = basename(pane:get_foreground_process_name() or ""):lower()
   if fg_proc == "zsh" or fg_proc == "bash" or fg_proc == "fish" or fg_proc == "sh" or fg_proc == "" then
     window:perform_action(act.ClearScrollback("ScrollbackAndViewport"), pane)
-    pane:send_text("\x15 printf '\\033[2J\\033[3J\\033[H' && agy\r")
-  end
-end
-
-local function launch_claude_cockpit(window, pane)
-  local cwd = extract_cwd(pane)
-  local in_git = is_git_repo(cwd)
-
-  local top_right_opts = {
-    direction = "Right",
-    size = 0.40,
-    cwd = cwd,
-  }
-  if in_git then
-    top_right_opts.args = {
-      "/bin/zsh",
-      "-lc",
-      "/opt/homebrew/bin/lazygit; exec /bin/zsh -l",
-    }
-  end
-
-  local top_right = pane:split(top_right_opts)
-
-  top_right:split({
-    direction = "Bottom",
-    size = 0.35,
-    cwd = cwd,
-    args = {
-      "/bin/zsh",
-      "-lc",
-      "python3 " .. MONITOR_SCRIPT .. "; exec /bin/zsh -l",
-    },
-  })
-
-  -- Mark this tab as a 3-pane cockpit tab
-  local tab = window:active_tab()
-  if tab then
-    wezterm.GLOBAL["cockpit_tab_" .. tostring(tab:tab_id())] = true
-  end
-
-  -- Launch claude cleanly in the left pane (wipe prior viewport & scrollback)
-  pane:activate()
-  local fg_proc = basename(pane:get_foreground_process_name() or ""):lower()
-  if fg_proc == "zsh" or fg_proc == "bash" or fg_proc == "fish" or fg_proc == "sh" or fg_proc == "" then
-    window:perform_action(act.ClearScrollback("ScrollbackAndViewport"), pane)
-    pane:send_text("\x15 printf '\\033[2J\\033[3J\\033[H' && claude\r")
+    pane:send_text("\x15 printf '\\033[2J\\033[3J\\033[H' && " .. cmd .. "\r")
   end
 end
 
@@ -1414,54 +1457,16 @@ local function is_cockpit_tab(tab)
   if not tab then
     return false
   end
-  local ok_panes, panes = pcall(function()
-    return tab:panes()
-  end)
-  if not ok_panes or not panes or #panes < 2 then
-    return false
-  end
-  local key = "cockpit_tab_" .. tostring(tab:tab_id())
-  if wezterm.GLOBAL[key] == true then
-    return true
-  end
-  for _, p in ipairs(panes) do
-    local proc = basename(p:get_foreground_process_name() or ""):lower()
-    local title = (p:get_title() or ""):lower()
-    if
-      proc == "antigravity"
-      or proc == "agy"
-      or proc == "lazygit"
-      or proc == "claude"
-      or proc == "opencode"
-      or proc == "oc"
-      or title:find("antigravity", 1, true)
-      or title:find("ai-monitor", 1, true)
-      or title:find("claude", 1, true)
-      or title:find("opencode", 1, true)
-    then
-      return true
-    end
-  end
-  return false
+  return wezterm.GLOBAL["cockpit_tab_" .. tostring(tab:tab_id())] == true
 end
 
-local function close_cockpit_or_send_ctrl_w(window, pane)
+local function close_cockpit_or_tab(window, pane)
   local tab = window:active_tab()
   if is_cockpit_tab(tab) then
     wezterm.GLOBAL["cockpit_tab_" .. tostring(tab:tab_id())] = nil
     window:perform_action(act.CloseCurrentTab({ confirm = false }), pane)
   else
-    window:perform_action(act.SendKey({ key = "w", mods = "CTRL" }), pane)
-  end
-end
-
-local function close_cockpit_or_pane(window, pane)
-  local tab = window:active_tab()
-  if is_cockpit_tab(tab) then
-    wezterm.GLOBAL["cockpit_tab_" .. tostring(tab:tab_id())] = nil
-    window:perform_action(act.CloseCurrentTab({ confirm = false }), pane)
-  else
-    window:perform_action(act.CloseCurrentPane({ confirm = true }), pane)
+    window:perform_action(act.CloseCurrentTab({ confirm = true }), pane)
   end
 end
 
@@ -1481,22 +1486,28 @@ local function project_switcher(window, pane)
     })
   end
 
-  -- Directories inside ~/dev
-  local ok, entries = pcall(wezterm.read_dir, DEV_DIR)
-  if ok and entries then
-    table.sort(entries)
-    for _, fullpath in ipairs(entries) do
-      local name = basename(fullpath)
-      if not name:match("^%.") then
-        local ok_dir = wezterm.run_child_process({ "/bin/test", "-d", fullpath })
-        if ok_dir then
-          table.insert(choices, {
-            id = "dir:" .. fullpath,
-            label = "󰉋  " .. name .. "  (" .. fullpath .. ")",
-          })
+  -- Directories inside ~/dev (no subprocesses: glob children to find folders)
+  local dir_set = {}
+  local dirs = {}
+  for _, pattern in ipairs({ "*/*", "*/.*" }) do
+    local ok, entries = pcall(wezterm.glob, pattern, DEV_DIR)
+    if ok and entries then
+      for _, rel in ipairs(entries) do
+        local name = rel:match("^([^/]+)/")
+        if name and not name:match("^%.") and not dir_set[name] then
+          dir_set[name] = true
+          table.insert(dirs, name)
         end
       end
     end
+  end
+  table.sort(dirs)
+  for _, name in ipairs(dirs) do
+    local fullpath = DEV_DIR .. "/" .. name
+    table.insert(choices, {
+      id = "dir:" .. fullpath,
+      label = "󰉋  " .. name .. "  (" .. fullpath .. ")",
+    })
   end
 
   window:perform_action(
@@ -1532,11 +1543,93 @@ end
 -- Hyperlinks & Quick Select
 -- ============================================================================
 config.hyperlink_rules = wezterm.default_hyperlink_rules()
--- Make file:line clickable (e.g., src/app.ts:42)
+-- Make file:line clickable (e.g., src/app.ts:42 or src/app.ts:42:10)
 table.insert(config.hyperlink_rules, {
-  regex = [[\b([a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+):(\d+)\b]],
-  format = "file://$1",
+  regex = [[\b([a-zA-Z0-9_./~-]+\.[a-zA-Z0-9]+):(\d+)(?::\d+)?\b]],
+  format = "edit:$1:$2",
 })
+
+local function file_exists(path)
+  local f = io.open(path, "r")
+  if f then
+    f:close()
+    return true
+  end
+  return false
+end
+
+wezterm.on("open-uri", function(window, pane, uri)
+  local target, line = uri:match("^edit:(.+):(%d+)$")
+  if not target or not line then
+    return nil
+  end
+
+  local cwd = extract_cwd(pane):gsub("/+$", "")
+  local resolved = target
+  if target:sub(1, 2) == "~/" then
+    resolved = HOME .. target:sub(2)
+  elseif target:sub(1, 1) ~= "/" then
+    resolved = cwd .. "/" .. target
+    if not file_exists(resolved) then
+      local ok, root_out = wezterm.run_child_process({
+        "/usr/bin/git",
+        "-C",
+        cwd,
+        "rev-parse",
+        "--show-toplevel",
+      })
+      if ok and root_out then
+        local repo_root = root_out:gsub("%s+$", "")
+        if repo_root ~= "" and file_exists(repo_root .. "/" .. target) then
+          resolved = repo_root .. "/" .. target
+        end
+      end
+    end
+  end
+
+  local env_editor = os.getenv("EDITOR") or ""
+  local editor_base = basename(env_editor:match("^(%S+)") or ""):lower()
+
+  if editor_base == "code" or editor_base == "cursor" or editor_base == "subl" then
+    wezterm.background_child_process({
+      "/usr/bin/env",
+      "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+      editor_base,
+      "--goto",
+      resolved .. ":" .. line,
+    })
+    return false
+  elseif editor_base == "zed" then
+    wezterm.background_child_process({
+      "/usr/bin/env",
+      "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+      "zed",
+      resolved .. ":" .. line,
+    })
+    return false
+  end
+
+  -- Open in a new tab using the login shell's $EDITOR (defaults to nvim)
+  local open_cmd = table.concat({
+    'ed="${EDITOR:-nvim}"',
+    'base="${ed%% *}"',
+    'base="${base##*/}"',
+    'case "$base" in',
+    '  code|cursor|subl) exec $ed --goto ' .. shell_quote(resolved .. ":" .. line) .. ' ;;',
+    '  zed|hx|helix) exec $ed ' .. shell_quote(resolved .. ":" .. line) .. ' ;;',
+    '  *) exec $ed +' .. line .. ' -- ' .. shell_quote(resolved) .. ' ;;',
+    'esac',
+  }, "; ")
+
+  window:perform_action(
+    act.SpawnCommandInNewTab({
+      cwd = cwd,
+      args = { "/bin/zsh", "-lc", open_cmd },
+    }),
+    pane
+  )
+  return false
+end)
 
 config.quick_select_patterns = {
   -- Git commit hashes (7-40 hex chars)
@@ -1548,71 +1641,34 @@ config.quick_select_patterns = {
 }
 
 -- ============================================================================
--- Keybindings
+-- Keybindings & Cockpit Menu (Cmd+Shift+A -> a / c / o / m)
 -- ============================================================================
+config.key_tables = {
+  cockpit_mode = {
+    { key = "a", action = wezterm.action_callback(function(w, p) launch_cockpit(w, p, "agy") end) },
+    { key = "c", action = wezterm.action_callback(function(w, p) launch_cockpit(w, p, "claude") end) },
+    { key = "o", action = wezterm.action_callback(function(w, p) launch_cockpit(w, p, "opencode") end) },
+    { key = "m", action = wezterm.action_callback(function(_w, p) launch_monitor_split(p, 0.30) end) },
+    { key = "Escape", action = act.PopKeyTable },
+  },
+}
+
 config.keys = {
-  -- 3-Pane Antigravity Cockpit (same tab) & Ctrl+W to close all 3 panes at once
-  { key = "A", mods = "CTRL|SHIFT", action = wezterm.action_callback(launch_agy_cockpit) },
-  -- 3-Pane OpenCode Cockpit (same tab): opencode + lazygit + monitor
-  { key = "O", mods = "CTRL|SHIFT", action = wezterm.action_callback(function(window, pane)
-    local cwd = extract_cwd(pane)
-    local in_git = is_git_repo(cwd)
-
-    local top_right_opts = {
-      direction = "Right",
-      size = 0.40,
-      cwd = cwd,
-    }
-    if in_git then
-      top_right_opts.args = {
-        "/bin/zsh",
-        "-lc",
-        "/opt/homebrew/bin/lazygit; exec /bin/zsh -l",
-      }
-    end
-
-    local top_right = pane:split(top_right_opts)
-
-    top_right:split({
-      direction = "Bottom",
-      size = 0.35,
-      cwd = cwd,
-      args = {
-        "/bin/zsh",
-        "-lc",
-        "python3 " .. MONITOR_SCRIPT .. "; exec /bin/zsh -l",
-      },
-    })
-
-    -- Mark this tab as a 3-pane cockpit tab
-    local tab = window:active_tab()
-    if tab then
-      wezterm.GLOBAL["cockpit_tab_" .. tostring(tab:tab_id())] = true
-    end
-
-    pane:activate()
-    window:perform_action(act.ClearScrollback("ScrollbackAndViewport"), pane)
-    pane:send_text("\x15 printf '\\033[2J\\033[3J\\033[H' && opencode\r")
-  end) },
-  -- 3-Pane Claude Cockpit (same tab): claude + lazygit + monitor
-  { key = "C", mods = "CTRL|SHIFT", action = wezterm.action_callback(launch_claude_cockpit) },
-  { key = "w", mods = "CTRL", action = wezterm.action_callback(close_cockpit_or_send_ctrl_w) },
-
-  -- Open standalone Antigravity Session Monitor in a bottom split
+  -- AI Cockpit & Monitor Menu (Cmd+Shift+A, then a=agy, c=claude, o=opencode, m=monitor)
   {
-    key = "M",
-    mods = "CTRL|SHIFT",
-    action = wezterm.action_callback(function(_win, pane)
-      pane:split({
-        direction = "Bottom",
-        size = 0.30,
-        args = { "/bin/zsh", "-lc", "python3 " .. MONITOR_SCRIPT .. "; exec /bin/zsh -l" },
-      })
-    end),
+    key = "a",
+    mods = "CMD|SHIFT",
+    action = act.ActivateKeyTable({
+      name = "cockpit_mode",
+      one_shot = true,
+      timeout_milliseconds = 2000,
+    }),
   },
 
-  -- Fuzzy Project / Workspace Switcher
-  { key = "P", mods = "CTRL|SHIFT", action = wezterm.action_callback(project_switcher) },
+  -- Close cockpit tab (without confirm) or normal tab (with confirm)
+  { key = "w", mods = "CMD|SHIFT", action = wezterm.action_callback(close_cockpit_or_tab) },
+
+  -- Fuzzy Project / Workspace Switcher (keeps Ctrl+Shift+P for Command Palette)
   { key = "p", mods = "CMD|SHIFT", action = wezterm.action_callback(project_switcher) },
 
   -- Quick Select (copy hashes, paths, URLs, UUIDs in 2 keystrokes)
@@ -1625,7 +1681,7 @@ config.keys = {
   -- Splits (iTerm2-style muscle memory on macOS)
   { key = "d", mods = "CMD", action = act.SplitHorizontal({ domain = "CurrentPaneDomain" }) },
   { key = "d", mods = "CMD|SHIFT", action = act.SplitVertical({ domain = "CurrentPaneDomain" }) },
-  { key = "w", mods = "CMD", action = wezterm.action_callback(close_cockpit_or_pane) },
+  { key = "w", mods = "CMD", action = act.CloseCurrentPane({ confirm = true }) },
   { key = "z", mods = "CMD|SHIFT", action = act.TogglePaneZoomState },
 
   -- Directional Pane Navigation
@@ -1633,10 +1689,6 @@ config.keys = {
   { key = "RightArrow", mods = "CMD|OPT", action = act.ActivatePaneDirection("Right") },
   { key = "UpArrow",    mods = "CMD|OPT", action = act.ActivatePaneDirection("Up") },
   { key = "DownArrow",  mods = "CMD|OPT", action = act.ActivatePaneDirection("Down") },
-  { key = "H", mods = "CTRL|SHIFT", action = act.ActivatePaneDirection("Left") },
-  { key = "L", mods = "CTRL|SHIFT", action = act.ActivatePaneDirection("Right") },
-  { key = "K", mods = "CTRL|SHIFT", action = act.ActivatePaneDirection("Up") },
-  { key = "J", mods = "CTRL|SHIFT", action = act.ActivatePaneDirection("Down") },
 
   -- Pane Resizing
   { key = "LeftArrow",  mods = "CMD|OPT|SHIFT", action = act.AdjustPaneSize({ "Left", 5 }) },

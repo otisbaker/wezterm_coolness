@@ -21,6 +21,7 @@ from pathlib import Path
 
 CACHE_DIR = Path.home() / ".cache" / "wezterm-status"
 STATE_FILE = CACHE_DIR / "state.json"
+PORTS_FILE = CACHE_DIR / "ports.json"
 
 DEV_PROCESS_NAMES = {
     "node", "bun", "deno", "python", "python3", "uvicorn", "gunicorn",
@@ -64,7 +65,7 @@ def probe_git(cwd: str) -> dict | None:
     if not cwd or not os.path.isdir(cwd):
         return None
     out = run_cmd(
-        ["/usr/bin/git", "-C", cwd, "status", "--porcelain=v2", "--branch"],
+        ["/usr/bin/git", "--no-optional-locks", "-C", cwd, "status", "--porcelain=v2", "--branch"],
         timeout=1.5,
     )
     if not out:
@@ -287,29 +288,46 @@ def probe_runtimes(cwd: str) -> list[dict]:
     return runtimes
 
 
+def atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def read_json_file(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def main() -> None:
     cwd = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
+    state_file = Path(sys.argv[2]) if len(sys.argv) > 2 else STATE_FILE
     now = time.time()
 
-    prev: dict = {}
-    if STATE_FILE.exists():
-        try:
-            prev = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            prev = {}
+    prev = read_json_file(state_file)
+    ports_cache = read_json_file(PORTS_FILE)
 
     same_cwd = prev.get("cwd") == cwd
-    prev_ts = float(prev.get("updated_at") or 0)
 
-    # Refresh git every call; reuse ports for 5s and runtimes for 25s on same cwd
+    # Refresh git every call; reuse global ports for 5s and per-cwd runtimes for 25s
     git_info = probe_git(cwd)
 
-    if (now - float(prev.get("ports_updated_at") or 0)) < 5.0 and "ports" in prev:
+    if (now - float(ports_cache.get("ports_updated_at") or 0)) < 5.0 and "ports" in ports_cache:
+        ports = ports_cache["ports"]
+        ports_ts = ports_cache["ports_updated_at"]
+    elif (now - float(prev.get("ports_updated_at") or 0)) < 5.0 and "ports" in prev:
         ports = prev["ports"]
         ports_ts = prev["ports_updated_at"]
     else:
         ports = probe_dev_ports()
         ports_ts = now
+        atomic_write_json(PORTS_FILE, {"ports": ports, "ports_updated_at": ports_ts})
 
     if same_cwd and (now - float(prev.get("runtimes_updated_at") or 0)) < 25.0 and "runtimes" in prev:
         runtimes = prev["runtimes"]
@@ -328,10 +346,7 @@ def main() -> None:
         "runtimes_updated_at": runtimes_ts,
     }
 
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(f".tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(data), encoding="utf-8")
-    os.replace(tmp, STATE_FILE)
+    atomic_write_json(state_file, data)
 
 
 if __name__ == "__main__":

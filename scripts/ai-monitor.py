@@ -23,8 +23,9 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 CACHE_DIR = Path.home() / ".cache" / "agy-sessions"
+AI_HOOK_CACHE_DIR = Path.home() / ".cache" / "wezterm-ai"
 SUMMARY_FILE = CACHE_DIR / "_summary.json"
-WEZTERM_BIN = "/opt/homebrew/bin/wezterm"
+WEZTERM_BIN = shutil.which("wezterm") or "/opt/homebrew/bin/wezterm"
 
 # Catppuccin Frappe ANSI 24-bit helpers
 def fg(hex_color: str) -> str:
@@ -461,6 +462,40 @@ def load_hook_states() -> list[dict]:
     return states
 
 
+def read_pane_hook_state(pane_id: str | None, tool: str) -> tuple[str, str, str] | None:
+    """Read per-pane hook state (~/.cache/wezterm-ai/<pane_id>.json) for Claude/Gemini."""
+    if not pane_id or tool not in ("claude", "gemini"):
+        return None
+    f = AI_HOOK_CACHE_DIR / f"{pane_id}.json"
+    if not f.is_file():
+        return None
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("tool") != tool:
+        return None
+    updated_at = float(data.get("updated_at") or 0)
+    if updated_at and (time.time() - updated_at) > 3600:
+        return None
+
+    raw_state = str(data.get("state") or "").lower()
+    detail = str(data.get("detail") or "")
+    if raw_state == "permission":
+        return "waiting", "approval", detail or "Needs approval"
+    if raw_state == "question":
+        return "waiting", "answer", detail or "Needs your answer"
+    if raw_state == "error":
+        return "error", "", detail or "Stopped with error"
+    if raw_state == "compacting":
+        return "compacting", "", detail or "Compacting context..."
+    if raw_state == "working":
+        return "working", "", detail or "Working..."
+    if raw_state == "idle":
+        return "idle", "", detail or "Waiting for input"
+    return None
+
+
 def format_age(ts: float | None, fallback: str = "") -> str:
     if not ts:
         return fallback
@@ -664,12 +699,17 @@ def collect_sessions() -> list[dict]:
         workspace = pane_info.get("workspace", "") if pane_info else ""
         pane_title = pane_info.get("title", "") if pane_info else ""
 
-        # Live pane check for sessions without hook files
+        # Prefer explicit per-pane hook state (Claude / Gemini), falling back to screen inspection
         st_init = "ready"
         reason_init = ""
         det_init = f"Up {pinfo['etime']}"
         snip_init = ""
-        if pane_id:
+        hook_res = read_pane_hook_state(pane_id, tool)
+        if hook_res is not None:
+            st_init, reason_init, det_init = hook_res
+            if st_init == "waiting":
+                snip_init = det_init
+        elif pane_id:
             scr_st, scr_reason, scr_snip = inspect_pane_screen(pane_id, tool, pane_title)
             if scr_st == "waiting":
                 st_init = "waiting"
@@ -707,14 +747,23 @@ def collect_sessions() -> list[dict]:
         )
 
     # Order: waiting/error first (needs your attention!), then active, then idle/ready, then exited
-    priority = {"error": 0, "waiting": 1, "thinking": 2, "working": 3, "idle": 4, "ready": 5, "exited": 6}
+    priority = {
+        "error": 0,
+        "waiting": 1,
+        "thinking": 2,
+        "working": 3,
+        "compacting": 3,
+        "idle": 4,
+        "ready": 5,
+        "exited": 6,
+    }
     sessions.sort(key=lambda s: (priority.get(s["status"], 9), -(s["updated_at"] or 0)))
 
     # Write lightweight summary (tagged with by_pane_tool so wezterm.lua never cross-contaminates tools)
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         alive_list = [s for s in sessions if s["alive"]]
-        active_list = [s for s in alive_list if s["status"] in ("thinking", "working")]
+        active_list = [s for s in alive_list if s["status"] in ("thinking", "working", "compacting")]
         waiting_list = [s for s in alive_list if s["status"] == "waiting"]
         error_list = [s for s in alive_list if s["status"] == "error"]
         idle_list = [s for s in alive_list if s["status"] in ("idle", "ready")]
@@ -783,7 +832,7 @@ def render(sessions: list[dict], selected: int, tick: int, once: bool = False) -
     n_err = sum(1 for s in alive if s["status"] == "error")
     n_app = sum(1 for s in alive if s["status"] == "waiting" and s.get("waiting_reason") == "approval")
     n_ans = sum(1 for s in alive if s["status"] == "waiting" and s.get("waiting_reason") != "approval")
-    n_work = sum(1 for s in alive if s["status"] in ("thinking", "working"))
+    n_work = sum(1 for s in alive if s["status"] in ("thinking", "working", "compacting"))
     n_idle = sum(1 for s in alive if s["status"] in ("idle", "ready"))
 
     lines: list[str] = []
@@ -811,7 +860,7 @@ def render(sessions: list[dict], selected: int, tick: int, once: bool = False) -
         lines.append("")
         lines.append(f"  {C_OVER0}No running AI sessions{RESET}")
         lines.append(
-            f"  {C_SUB0}Press {C_LAV}Ctrl+Shift+A{C_SUB0} (Antigravity) · {C_LAV}Ctrl+Shift+O{C_SUB0} (OpenCode) · {C_LAV}Ctrl+Shift+C{C_SUB0} (Claude) to start{RESET}"
+            f"  {C_SUB0}Press {C_LAV}Cmd+Shift+A{C_SUB0} then {C_LAV}a{C_SUB0} (Antigravity) · {C_LAV}c{C_SUB0} (Claude) · {C_LAV}o{C_SUB0} (OpenCode){RESET}"
         )
     else:
         two_line = body_rows >= len(sessions) * 2 and cols >= 38
@@ -837,6 +886,8 @@ def render(sessions: list[dict], selected: int, tick: int, once: bool = False) -
                 icon, st_col, label = spin, C_PEACH, "THINKING"
             elif status == "working":
                 icon, st_col, label = spin, C_PEACH, "WORKING"
+            elif status == "compacting":
+                icon, st_col, label = spin, C_PEACH, "COMPACTING"
             elif status == "error":
                 icon, st_col, label = "✗", C_RED, "ERROR"
             elif status == "idle":
@@ -846,7 +897,7 @@ def render(sessions: list[dict], selected: int, tick: int, once: bool = False) -
             else:
                 icon, st_col, label = "·", C_OVER0, "ENDED"
 
-            age_ts = s["turn_started_at"] if status in ("thinking", "working") else s["updated_at"]
+            age_ts = s["turn_started_at"] if status in ("thinking", "working", "compacting") else s["updated_at"]
             age = format_age(age_ts, s.get("etime", ""))
             tab_tag = f" T{s['tab_num']}" if s.get("tab_num") else ""
             tool_icon = {"antigravity": "󰚩", "claude": "🧠", "opencode": "🤖", "gemini": "✦"}.get(s.get("tool", ""), "💬")
@@ -890,19 +941,26 @@ def render(sessions: list[dict], selected: int, tick: int, once: bool = False) -
 
 
 def clear_ended_sessions() -> None:
-    if not CACHE_DIR.exists():
-        return
-    procs = get_running_ai_processes()
-    for f in CACHE_DIR.glob("*.json"):
-        if f.name.startswith("_"):
-            continue
-        try:
-            data = json.loads(f.read_text(encoding="utf-8"))
-            pid = data.get("pid")
-            if not (pid and (pid in procs or pid_alive(pid))):
+    if CACHE_DIR.exists():
+        procs = get_running_ai_processes()
+        for f in CACHE_DIR.glob("*.json"):
+            if f.name.startswith("_"):
+                continue
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+                pid = data.get("pid")
+                if not (pid and (pid in procs or pid_alive(pid))):
+                    f.unlink(missing_ok=True)
+            except Exception:
                 f.unlink(missing_ok=True)
-        except Exception:
-            f.unlink(missing_ok=True)
+
+    if AI_HOOK_CACHE_DIR.exists():
+        live_panes = {str(p.get("pane_id")) for p in get_wezterm_panes()}
+        for f in AI_HOOK_CACHE_DIR.glob("*.json"):
+            if ".tmp." in f.name:
+                continue
+            if f.stem not in live_panes:
+                f.unlink(missing_ok=True)
 
 
 def jump_to_pane(session: dict) -> None:
