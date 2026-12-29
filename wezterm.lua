@@ -76,7 +76,7 @@ config.set_environment_variables = {
 config.color_scheme = "Catppuccin Frappe"
 config.front_end = "WebGpu"
 config.max_fps = 120
-config.animation_fps = 60
+config.animation_fps = 10
 
 config.font = wezterm.font_with_fallback({
   {
@@ -104,6 +104,8 @@ config.inactive_pane_hsb = {
 
 config.default_cursor_style = "BlinkingBar"
 config.cursor_blink_rate = 550
+config.cursor_blink_ease_in = "Constant"
+config.cursor_blink_ease_out = "Constant"
 config.scrollback_lines = 20000
 config.audible_bell = "Disabled"
 config.visual_bell = {

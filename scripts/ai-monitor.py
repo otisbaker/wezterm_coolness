@@ -1013,6 +1013,7 @@ def main() -> None:
             script_mtime = 0.0
         selected = 0
         tick = 0
+        last_frame = ""
 
         while running:
             now = time.time()
@@ -1034,11 +1035,23 @@ def main() -> None:
                 else:
                     selected = 0
 
-            sys.stdout.write(render(sessions, selected, tick))
-            sys.stdout.flush()
-            tick += 1
+            has_active = any(
+                s["alive"] and s["status"] in ("thinking", "working", "compacting")
+                for s in sessions
+            )
+            frame = render(sessions, selected, tick)
+            if frame != last_frame:
+                sys.stdout.write(frame)
+                sys.stdout.flush()
+                last_frame = frame
+            if has_active:
+                tick += 1
 
-            rlist, _, _ = select.select([sys.stdin], [], [], 0.25)
+            timeout = 0.25 if has_active else 0.6
+            try:
+                rlist, _, _ = select.select([sys.stdin], [], [], timeout)
+            except InterruptedError:
+                rlist = []
             if rlist:
                 ch = os.read(fd, 8)
                 if ch in (b"q", b"Q", b"\x03"):
