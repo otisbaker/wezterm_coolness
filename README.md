@@ -135,7 +135,7 @@ The tab bar sits at the bottom (`tab_bar_at_bottom = true`, `use_fancy_tab_bar =
 - **Right Status (powered by `status-probe.py`)**:
   - Keyed per window (`state-win-<id>.json`) so multiple windows in different directories never clobber each other or thrash the probe; `git status` runs with `--no-optional-locks` to avoid contending on `.git/index.lock`.
   - **Listening Dev Ports** (teal, shared 5s cache in `ports.json`): Up to 3 listening dev TCP ports (`+N` if more).
-  - **Contextual Runtime Versions** (up to 2 per project, cached 25s per CWD): Python, Java (reads SDKMAN symlink without spawning a JVM), Node, Go, Rust.
+  - **Contextual Runtime Versions** (full `X.Y.Z` versions, up to 2 per project, cached 25s per CWD): Python, Java (SDKMAN / `$JAVA_HOME` without spawning a JVM), Kotlin, Scala, Bun, Deno, Node, Go, Rust, Ruby, PHP, Swift, .NET, Elixir, Zig, Dart, Lua, C/C++, Haskell, Perl, and Julia (including `.tool-versions` for `asdf`/`mise`).
   - **Current Directory** (blue): Active pane working directory with `~` home abbreviation and middle truncation.
   - **Git Status** (mauve when clean, peach when dirty): Branch name (or short SHA when detached), dirty file count (`*N`), and ahead/behind counts (`↑N`, `↓N`).
   - **Battery & Clock**: Color-coded battery percentage and 24-hour `HH:MM`.

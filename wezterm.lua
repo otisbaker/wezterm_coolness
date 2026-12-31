@@ -341,6 +341,24 @@ local function probe_state_path(win_id)
   return PROBE_CACHE_DIR .. "/state-win-" .. tostring(win_id) .. ".json"
 end
 
+local PROBE_PATH = table.concat({
+  HOME .. "/.pyenv/shims",
+  HOME .. "/.local/share/mise/shims",
+  HOME .. "/.asdf/shims",
+  HOME .. "/.rbenv/shims",
+  HOME .. "/.cargo/bin",
+  HOME .. "/.bun/bin",
+  HOME .. "/.deno/bin",
+  HOME .. "/.ghcup/bin",
+  HOME .. "/.dotnet",
+  HOME .. "/go/bin",
+  "/usr/local/go/bin",
+  "/opt/homebrew/bin",
+  "/usr/local/bin",
+  "/usr/bin",
+  "/bin",
+}, ":")
+
 local function maybe_refresh_probe(win_id, cwd)
   local now = os.time()
   local key = tostring(win_id)
@@ -349,7 +367,8 @@ local function maybe_refresh_probe(win_id, cwd)
     last_probe_by_win[key] = { ts = now, cwd = cwd }
     wezterm.background_child_process({
       "/usr/bin/env",
-      "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+      "PATH=" .. PROBE_PATH,
+      "WEZTERM_LUA_VERSION=" .. tostring(_VERSION or ""),
       "python3",
       PROBE_SCRIPT,
       cwd,
@@ -358,19 +377,56 @@ local function maybe_refresh_probe(win_id, cwd)
   end
 end
 
+local RUNTIME_COLORS = {
+  python  = P.yellow,
+  java    = P.red,
+  kotlin  = P.mauve,
+  scala   = P.red,
+  bun     = P.peach,
+  deno    = P.teal,
+  node    = P.green,
+  go      = P.sapphire,
+  rust    = P.peach,
+  ruby    = P.red,
+  php     = P.mauve,
+  swift   = P.peach,
+  dotnet  = P.mauve,
+  elixir  = P.mauve,
+  zig     = P.yellow,
+  dart    = P.sapphire,
+  lua     = P.blue,
+  cpp     = P.blue,
+  haskell = P.mauve,
+  perl    = P.sapphire,
+  julia   = P.mauve,
+}
+
+local RUNTIME_LABELS = {
+  python  = "Python",
+  java    = "Java",
+  kotlin  = "Kotlin",
+  scala   = "Scala",
+  bun     = "Bun",
+  deno    = "Deno",
+  node    = "Node",
+  go      = "Go",
+  rust    = "Rust",
+  ruby    = "Ruby",
+  php     = "PHP",
+  swift   = "Swift",
+  dotnet  = ".NET",
+  elixir  = "Elixir",
+  zig     = "Zig",
+  dart    = "Dart",
+  lua     = "Lua",
+  cpp     = "C/C++",
+  haskell = "Haskell",
+  perl    = "Perl",
+  julia   = "Julia",
+}
+
 local function runtime_color(name)
-  if name == "python" then
-    return P.yellow
-  elseif name == "java" then
-    return P.red
-  elseif name == "node" then
-    return P.green
-  elseif name == "go" then
-    return P.sapphire
-  elseif name == "rust" then
-    return P.peach
-  end
-  return P.lavender
+  return RUNTIME_COLORS[name] or P.lavender
 end
 
 local AI_PRIO = {
@@ -1332,11 +1388,13 @@ wezterm.on("update-status", function(window, pane)
     push_pill(right_cells, P.surface0, P.teal, "󰒍 " .. table.concat(shown, " ") .. extra, false)
   end
 
-  -- 2. Contextual active runtime versions (Python, Java, Node, Go, Rust)
+  -- 2. Contextual active runtime versions
   if probe and probe.cwd == cwd and type(probe.runtimes) == "table" and #probe.runtimes > 0 then
     for _, rt in ipairs(probe.runtimes) do
       if rt.icon and rt.version then
-        push_pill(right_cells, P.surface0, runtime_color(rt.name), rt.icon .. " " .. rt.version, false)
+        local rt_label = (rt.name and RUNTIME_LABELS[rt.name]) or rt.name or ""
+        local text = rt_label ~= "" and (rt.icon .. " " .. rt_label .. " " .. rt.version) or (rt.icon .. " " .. rt.version)
+        push_pill(right_cells, P.surface0, runtime_color(rt.name), text, false)
       end
     end
   end
