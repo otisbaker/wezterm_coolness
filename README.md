@@ -138,7 +138,7 @@ The tab bar sits at the bottom (`tab_bar_at_bottom = true`, `use_fancy_tab_bar =
   - **Contextual Runtime Versions** (full `X.Y.Z` versions, up to 2 per project, cached 25s per CWD): Python, Java (SDKMAN / `$JAVA_HOME` without spawning a JVM), Kotlin, Scala, Bun, Deno, Node, Go, Rust, Ruby, PHP, Swift, .NET, Elixir, Zig, Dart, Lua, C/C++, Haskell, Perl, and Julia (including `.tool-versions` for `asdf`/`mise`).
   - **Current Directory** (blue): Active pane working directory with `~` home abbreviation and middle truncation.
   - **Git Status** (mauve when clean, peach when dirty): Branch name (or short SHA when detached), dirty file count (`*N`), and ahead/behind counts (`↑N`, `↓N`).
-  - **Battery & Clock**: Color-coded battery percentage and 24-hour `HH:MM`.
+  - **Battery & Clock**: Color-coded battery percentage and 24-hour local + UTC clock (`HH:MM · HH:MM UTC`).
 
 ### 4. Fuzzy Project & Workspace Switcher (`Cmd+Shift+P`)
 

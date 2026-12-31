@@ -1444,8 +1444,9 @@ wezterm.on("update-status", function(window, pane)
     break
   end
 
-  -- 6. Clock
-  push_pill(right_cells, P.surface1, P.text, "󰥔 " .. wezterm.strftime("%H:%M"), false)
+  -- 6. Clock (local + UTC)
+  local clock_text = "󰥔 " .. wezterm.strftime("%H:%M") .. " · " .. wezterm.strftime_utc("%H:%M") .. " UTC"
+  push_pill(right_cells, P.surface1, P.text, clock_text, false)
   table.insert(right_cells, { Background = { Color = P.mantle } })
   table.insert(right_cells, { Text = " " })
 
