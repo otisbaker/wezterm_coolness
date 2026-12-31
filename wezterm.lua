@@ -266,6 +266,43 @@ local function format_cwd(path, max_len)
   return wezterm.truncate_right(display, math.max(1, max_len - 1)) .. "…"
 end
 
+local function format_branch(branch, max_len)
+  if not branch or branch == "" then
+    return ""
+  end
+  max_len = max_len or 32
+
+  local width = wezterm.column_width and wezterm.column_width(branch) or #branch
+  if width <= max_len then
+    return branch
+  end
+
+  local parts = {}
+  for part in branch:gmatch("[^/]+") do
+    table.insert(parts, part)
+  end
+
+  if #parts >= 3 then
+    local prefix = parts[1] .. "/"
+    if #parts >= 4 then
+      local two_tail = prefix .. "…/" .. parts[#parts - 1] .. "/" .. parts[#parts]
+      local w2 = wezterm.column_width and wezterm.column_width(two_tail) or #two_tail
+      if w2 <= max_len then
+        return two_tail
+      end
+    end
+
+    local one_tail = prefix .. "…/" .. parts[#parts]
+    local w1 = wezterm.column_width and wezterm.column_width(one_tail) or #one_tail
+    if w1 <= max_len then
+      return one_tail
+    end
+    return wezterm.truncate_right(one_tail, math.max(1, max_len - 1)) .. "…"
+  end
+
+  return wezterm.truncate_right(branch, math.max(1, max_len - 1)) .. "…"
+end
+
 local function is_git_repo(dir)
   local ok, stdout = wezterm.run_child_process({
     "/usr/bin/git",
@@ -1415,7 +1452,7 @@ wezterm.on("update-status", function(window, pane)
   -- 2. Git branch + dirty/sync status for active pane
   if probe and probe.cwd == cwd and type(probe.git) == "table" and probe.git.branch then
     local g = probe.git
-    local branch = wezterm.truncate_right(g.branch, 18)
+    local branch = format_branch(g.branch, 32)
     local indicators = {}
     local col = P.mauve
     if (g.dirty or 0) > 0 then
