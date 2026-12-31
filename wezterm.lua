@@ -299,7 +299,7 @@ local function process_icon(proc_name)
     return "", P.red
   elseif name == "opencode" or name == "oc" or name == ".opencode" then
     return "🤖", P.blue
-  elseif name == "claude" then
+  elseif name == "claude" or name:match("^claude[_%-]%d") then
     return "🧠", P.pink
   elseif name == "gemini" then
     return "✦", P.sapphire
@@ -470,16 +470,31 @@ local function has_braille_spinner(s)
   return false
 end
 
+local function has_claude_spinner(s)
+  if not s or s == "" then
+    return false
+  end
+  return has_braille_spinner(s)
+    or s:find("●●", 1, true) ~= nil
+    or (s:find("●", 1, true) ~= nil and (s:find("○", 1, true) ~= nil or s:find("◌", 1, true) ~= nil or s:find("·", 1, true) ~= nil))
+end
+
 -- Identify which AI CLI (if any) is actually running in a pane based on live process
 -- name and title. Never trusts stale summary.by_pane entries (pane IDs are recycled
 -- across WezTerm restarts) and never matches shells or unrelated tools by directory title.
 local function detect_pane_ai_tool(proc_name, pane_title)
+  local full_low = (proc_name or ""):lower()
   local proc = basename(proc_name or ""):lower()
   local ptitle = (pane_title or ""):lower()
 
   if proc == "antigravity" or proc == "agy" or proc == "antigravity-cli" then
     return "antigravity"
-  elseif proc == "claude" then
+  elseif
+    proc == "claude"
+    or proc:match("^claude[_%-]%d")
+    or full_low:find("/claudecode/versions/", 1, true)
+    or full_low:find("/claude/versions/", 1, true)
+  then
     return "claude"
   elseif proc == "opencode" or proc == "oc" or proc == ".opencode" then
     return "opencode"
@@ -502,8 +517,8 @@ local function detect_pane_ai_tool(proc_name, pane_title)
     ptitle == "claude"
     or ptitle:find("claude code", 1, true)
     or ptitle:find("✳", 1, true)
-    or (is_semver and (ptitle:find("claude", 1, true) or has_braille_spinner(pane_title)))
-    or (proc == "node" and has_braille_spinner(pane_title))
+    or (is_semver and (ptitle:find("claude", 1, true) or has_claude_spinner(pane_title)))
+    or ((proc == "node" or proc == "") and has_claude_spinner(pane_title))
   then
     return "claude"
   elseif ptitle == "opencode" or ptitle:match("^oc%s*|") or (proc == "" and ptitle:find("opencode", 1, true)) then
@@ -709,7 +724,7 @@ local function inspect_mux_pane_ai(mux_pane, tool, raw_title)
       elseif title:find("◇", 1, true) then
         return "not_active", nil
       end
-    elseif tool == "claude" and has_braille_spinner(title) then
+    elseif tool == "claude" and has_claude_spinner(title) then
       return "active", nil
     end
     return nil, nil
@@ -798,7 +813,7 @@ local function inspect_mux_pane_ai(mux_pane, tool, raw_title)
     if contains_any(bottom_low, ACTIVE_MARKERS) then
       return "active", nil
     end
-    if (tool == "gemini" and title:find("✦", 1, true)) or (tool == "claude" and has_braille_spinner(title)) then
+    if (tool == "gemini" and title:find("✦", 1, true)) or (tool == "claude" and has_claude_spinner(title)) then
       return "active", nil
     end
     if (tool == "gemini" and title:find("◇", 1, true)) or footer_low:find("? for shortcuts", 1, true) then
@@ -826,7 +841,7 @@ local function inspect_mux_pane_ai(mux_pane, tool, raw_title)
     elseif title:find("✦", 1, true) then
       return "active", nil
     end
-  elseif tool == "claude" and has_braille_spinner(title) then
+  elseif tool == "claude" and has_claude_spinner(title) then
     return "active", nil
   end
 
@@ -948,6 +963,20 @@ local function refresh_live_ai(summary)
           if pane_hook_st then
             st = pane_hook_st
             reason = pane_hook_reason
+            -- Claude Code sends no event when you approve/answer; cross-check the screen
+            -- so waiting clears immediately once the dialog is gone.
+            if st == "waiting" then
+              local scr_st, scr_reason = inspect_mux_pane_ai(p, tool, raw_title)
+              if scr_st == "active" then
+                st = "working"
+                reason = nil
+              elseif scr_st == "not_active" then
+                st = "idle"
+                reason = nil
+              elseif scr_st == "waiting" and scr_reason then
+                reason = scr_reason
+              end
+            end
           else
             -- Only apply agy-hook.py summary state to confirmed Antigravity panes
             -- (or matching tool entries if by_pane_tool is present).
@@ -1368,7 +1397,7 @@ wezterm.on("update-status", function(window, pane)
   table.insert(left_cells, { Text = " " })
   window:set_left_status(wezterm.format(left_cells))
 
-  -- ---- RIGHT STATUS: Ports · Runtimes · CWD · Git · Battery · Clock ----
+  -- ---- RIGHT STATUS: CWD · Git · Runtimes · Clock ----
   local right_cells = {}
   local win_id = window:window_id()
   local cwd = extract_cwd(pane)
@@ -1377,35 +1406,13 @@ wezterm.on("update-status", function(window, pane)
   end
   local probe = read_json_file(probe_state_path(win_id))
 
-  -- 1. Listening local dev ports
-  if probe and type(probe.ports) == "table" and #probe.ports > 0 then
-    local shown = {}
-    local limit = math.min(3, #probe.ports)
-    for i = 1, limit do
-      table.insert(shown, ":" .. tostring(probe.ports[i]))
-    end
-    local extra = #probe.ports > limit and (" +" .. tostring(#probe.ports - limit)) or ""
-    push_pill(right_cells, P.surface0, P.teal, "󰒍 " .. table.concat(shown, " ") .. extra, false)
-  end
-
-  -- 2. Contextual active runtime versions
-  if probe and probe.cwd == cwd and type(probe.runtimes) == "table" and #probe.runtimes > 0 then
-    for _, rt in ipairs(probe.runtimes) do
-      if rt.icon and rt.version then
-        local rt_label = (rt.name and RUNTIME_LABELS[rt.name]) or rt.name or ""
-        local text = rt_label ~= "" and (rt.icon .. " " .. rt_label .. " " .. rt.version) or (rt.icon .. " " .. rt.version)
-        push_pill(right_cells, P.surface0, runtime_color(rt.name), text, false)
-      end
-    end
-  end
-
-  -- 3. Current working directory
+  -- 1. Current working directory
   local cwd_label = format_cwd(cwd, 32)
   if cwd_label ~= "" then
     push_pill(right_cells, P.surface0, P.blue, "󰉋 " .. cwd_label, false)
   end
 
-  -- 4. Git branch + dirty/sync status for active pane
+  -- 2. Git branch + dirty/sync status for active pane
   if probe and probe.cwd == cwd and type(probe.git) == "table" and probe.git.branch then
     local g = probe.git
     local branch = wezterm.truncate_right(g.branch, 18)
@@ -1425,26 +1432,18 @@ wezterm.on("update-status", function(window, pane)
     push_pill(right_cells, P.surface0, col, " " .. branch .. suffix, false)
   end
 
-  -- 5. Battery
-  for _, b in ipairs(wezterm.battery_info()) do
-    local pct = math.floor(b.state_of_charge * 100 + 0.5)
-    local icon = "󰁹"
-    local col = P.green
-    if b.state == "Charging" then
-      icon = "󰂄"
-      col = P.sapphire
-    elseif pct <= 20 then
-      icon = "󰁻"
-      col = P.red
-    elseif pct <= 50 then
-      icon = "󰁾"
-      col = P.yellow
+  -- 3. Contextual active runtime versions
+  if probe and probe.cwd == cwd and type(probe.runtimes) == "table" and #probe.runtimes > 0 then
+    for _, rt in ipairs(probe.runtimes) do
+      if rt.icon and rt.version then
+        local rt_label = (rt.name and RUNTIME_LABELS[rt.name]) or rt.name or ""
+        local text = rt_label ~= "" and (rt.icon .. " " .. rt_label .. " " .. rt.version) or (rt.icon .. " " .. rt.version)
+        push_pill(right_cells, P.surface0, runtime_color(rt.name), text, false)
+      end
     end
-    push_pill(right_cells, P.surface0, col, string.format("%s %d%%", icon, pct), false)
-    break
   end
 
-  -- 6. Clock (local + UTC)
+  -- 4. Clock (local + UTC)
   local clock_text = "󰥔 " .. wezterm.strftime("%H:%M") .. " · " .. wezterm.strftime_utc("%H:%M") .. " UTC"
   push_pill(right_cells, P.surface1, P.text, clock_text, false)
   table.insert(right_cells, { Background = { Color = P.mantle } })

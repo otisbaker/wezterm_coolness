@@ -14,7 +14,7 @@ Works from any WezTerm config directory (`wezterm.config_dir` is used to locate 
 | `scripts/ai-hook.py` | Lightweight per-pane lifecycle hook handler for **Claude Code** (`--tool claude`) and **Gemini CLI** (`--tool gemini`). Writes atomic per-pane JSON files under `~/.cache/wezterm-ai/<pane_id>.json`. |
 | `scripts/agy-hook.py` | **Antigravity CLI** lifecycle hook handler (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`). Writes per-session JSON and `_summary.json` under `~/.cache/agy-sessions/` and sends macOS notifications when unfocused. |
 | `scripts/ai-monitor.py` | Interactive Catppuccin Frappé TUI dashboard for live Antigravity, Claude Code, OpenCode, and Gemini sessions. Combines `ps`/`lsof`, `wezterm cli`, and hook cache files; lets you jump straight to any session's pane. |
-| `scripts/status-probe.py` | Non-blocking background telemetry probe writing per-window atomic JSON (`~/.cache/wezterm-status/state-win-<id>.json`) and a shared port cache (`ports.json`). Collects lock-safe git status (`--no-optional-locks`), listening local dev ports, and contextual runtime versions. |
+| `scripts/status-probe.py` | Non-blocking background telemetry probe writing per-window atomic JSON (`~/.cache/wezterm-status/state-win-<id>.json`). Collects lock-safe git status (`--no-optional-locks`) and contextual runtime versions. |
 
 > All helper scripts use Python 3's standard library only (no third-party packages required).
 
@@ -124,7 +124,7 @@ Statuses are prioritized from most urgent to least urgent so multi-pane tabs and
 The tab bar sits at the bottom (`tab_bar_at_bottom = true`, `use_fancy_tab_bar = false`) and updates every `1000ms` (with cross-window throttling so AI pane inspection runs at most once per tick across all windows, and `format-tab-title` reads only cached in-memory state):
 
 ```text
-[ Workspace ] [ AI Status ] [ Mode ] [ ZOOM ]   (1 tab) (2 tab) (+)   [ Ports ] [ Runtimes ] [ CWD ] [ Git ] [ Battery ] [ Clock ]
+[ Workspace ] [ AI Status ] [ Mode ] [ ZOOM ]   (1 tab) (2 tab) (+)   [ CWD ] [ Git ] [ Runtimes ] [ Clock ]
 ```
 
 - **Left Status**:
@@ -134,11 +134,10 @@ The tab bar sits at the bottom (`tab_bar_at_bottom = true`, `use_fancy_tab_bar =
   - **Zoom pill** (yellow): Shown when a pane in the active tab is zoomed.
 - **Right Status (powered by `status-probe.py`)**:
   - Keyed per window (`state-win-<id>.json`) so multiple windows in different directories never clobber each other or thrash the probe; `git status` runs with `--no-optional-locks` to avoid contending on `.git/index.lock`.
-  - **Listening Dev Ports** (teal, shared 5s cache in `ports.json`): Up to 3 listening dev TCP ports (`+N` if more).
-  - **Contextual Runtime Versions** (full `X.Y.Z` versions, up to 2 per project, cached 25s per CWD): Python, Java (SDKMAN / `$JAVA_HOME` without spawning a JVM), Kotlin, Scala, Bun, Deno, Node, Go, Rust, Ruby, PHP, Swift, .NET, Elixir, Zig, Dart, Lua, C/C++, Haskell, Perl, and Julia (including `.tool-versions` for `asdf`/`mise`).
   - **Current Directory** (blue): Active pane working directory with `~` home abbreviation and middle truncation.
   - **Git Status** (mauve when clean, peach when dirty): Branch name (or short SHA when detached), dirty file count (`*N`), and ahead/behind counts (`↑N`, `↓N`).
-  - **Battery & Clock**: Color-coded battery percentage and 24-hour local + UTC clock (`HH:MM · HH:MM UTC`).
+  - **Contextual Runtime Versions** (full `X.Y.Z` versions, up to 2 per project, cached 25s per CWD): Python, Java (SDKMAN / `$JAVA_HOME` without spawning a JVM), Kotlin, Scala, Bun, Deno, Node, Go, Rust, Ruby, PHP, Swift, .NET, Elixir, Zig, Dart, Lua, C/C++, Haskell, Perl, and Julia (including `.tool-versions` for `asdf`/`mise`).
+  - **Clock**: 24-hour local + UTC clock (`HH:MM · HH:MM UTC`).
 
 ### 4. Fuzzy Project & Workspace Switcher (`Cmd+Shift+P`)
 

@@ -100,6 +100,20 @@ DIRECT_AI_TOOLS = {
 RUNTIME_COMMS = {"node", "bun", "deno", "python", "python3", "env"}
 
 
+def normalize_tty(tty_val: str | None) -> str:
+    """Normalize TTY names from ps ('ttys000' / 's000') and wezterm ('/dev/ttys000')."""
+    if not tty_val:
+        return ""
+    t = tty_val.strip()
+    if not t or t in ("?", "??"):
+        return ""
+    if t.startswith("/dev/"):
+        t = t[5:]
+    if re.fullmatch(r"s\d+", t):
+        t = "tty" + t
+    return t
+
+
 def normalize_tool_from_token(token: str) -> str | None:
     t = token.strip().lower()
     if not t:
@@ -107,7 +121,9 @@ def normalize_tool_from_token(token: str) -> str | None:
     base = os.path.basename(t)
     if base in DIRECT_AI_TOOLS:
         return DIRECT_AI_TOOLS[base]
-    if "@anthropic-ai/claude-code" in t or "/claude/versions/" in t:
+    if re.match(r"^claude[_-]\d", base):
+        return "claude"
+    if "@anthropic-ai/claude-code" in t or "/claude/versions/" in t or "/claudecode/versions/" in t:
         return "claude"
     if "@google/gemini-cli" in t:
         return "gemini"
@@ -117,11 +133,11 @@ def normalize_tool_from_token(token: str) -> str | None:
 
 
 def get_running_ai_processes() -> dict[int, dict]:
-    """Return {pid: {pid, ppid, etime, args, cwd, tool}} for running AI tool processes."""
+    """Return {pid: {pid, ppid, tty, etime, args, cwd, tool}} for running AI tool processes."""
     procs: dict[int, dict] = {}
     try:
         out = subprocess.check_output(
-            ["ps", "-axo", "pid=,ppid=,etime=,comm=,args="],
+            ["ps", "-axo", "pid=,ppid=,tty=,etime=,comm=,args="],
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=2.0,
@@ -130,15 +146,15 @@ def get_running_ai_processes() -> dict[int, dict]:
         return procs
 
     for line in out.splitlines():
-        parts = line.strip().split(None, 4)
-        if len(parts) < 5:
+        parts = line.strip().split(None, 5)
+        if len(parts) < 6:
             continue
         try:
             pid = int(parts[0])
             ppid = int(parts[1])
         except ValueError:
             continue
-        etime, comm, args = parts[2], parts[3], parts[4]
+        tty_name, etime, comm, args = normalize_tty(parts[2]), parts[3], parts[4], parts[5]
         comm_base = os.path.basename(comm).lower()
         args_low = args.lower()
 
@@ -162,6 +178,8 @@ def get_running_ai_processes() -> dict[int, dict]:
         # Detect AI tool strictly from comm or runtime entry-point script (not arbitrary args/paths)
         tool = DIRECT_AI_TOOLS.get(comm_base)
         if not tool:
+            tool = normalize_tool_from_token(comm)
+        if not tool:
             argv = args.split()
             is_semver = bool(re.match(r"^\d+\.\d+", comm_base))
             if is_semver and argv:
@@ -182,6 +200,7 @@ def get_running_ai_processes() -> dict[int, dict]:
         procs[pid] = {
             "pid": pid,
             "ppid": ppid,
+            "tty": tty_name,
             "etime": etime,
             "args": args,
             "cwd": "",
@@ -267,6 +286,16 @@ SIGN_OFF_RE = re.compile(
 
 def has_braille_spinner(text: str) -> bool:
     return any(0x2801 <= ord(ch) <= 0x28FF for ch in text)
+
+
+def has_claude_spinner(text: str) -> bool:
+    if not text:
+        return False
+    return (
+        has_braille_spinner(text)
+        or "●●" in text
+        or ("●" in text and any(ch in text for ch in ("○", "◌", "·")))
+    )
 
 
 def is_hrule_line(s: str) -> bool:
@@ -363,7 +392,7 @@ def inspect_pane_screen(
                 return "active", "", ""
             if "◇" in pane_title:
                 return "not_active", "", ""
-        elif tool == "claude" and has_braille_spinner(pane_title):
+        elif tool == "claude" and has_claude_spinner(pane_title):
             return "active", "", ""
         return None, "", ""
 
@@ -395,7 +424,7 @@ def inspect_pane_screen(
             return "waiting", "approval", "Waiting for your approval"
         if any(m in bottom_low for m in ACTIVE_MARKERS):
             return "active", "", ""
-        if (tool == "gemini" and "✦" in pane_title) or (tool == "claude" and has_braille_spinner(pane_title)):
+        if (tool == "gemini" and "✦" in pane_title) or (tool == "claude" and has_claude_spinner(pane_title)):
             return "active", "", ""
         if (tool == "gemini" and "◇" in pane_title) or "? for shortcuts" in footer_low:
             return "not_active", "", ""
@@ -412,7 +441,7 @@ def inspect_pane_screen(
             return "waiting", "approval", "Waiting for your approval"
         if "✦" in pane_title:
             return "active", "", ""
-    elif tool == "claude" and has_braille_spinner(pane_title):
+    elif tool == "claude" and has_claude_spinner(pane_title):
         return "active", "", ""
 
     if top_rule > 0:
@@ -515,7 +544,7 @@ def detect_pane_title_tool(title: str) -> str | None:
         return "antigravity"
     if "opencode" in low or re.match(r"^oc\s*\|", low):
         return "opencode"
-    if "claude" in low or "✳" in title or has_braille_spinner(title):
+    if "claude" in low or "✳" in title or has_claude_spinner(title):
         return "claude"
     if "gemini" in low or any(g in title for g in ("◇", "✦", "✋")):
         return "gemini"
@@ -528,10 +557,14 @@ def collect_sessions() -> list[dict]:
     hook_states = load_hook_states()
 
     pane_by_id = {str(p.get("pane_id")): p for p in panes}
+    pane_by_tty: dict[str, dict] = {}
     # Map (tool, cwd) and cwd -> list of wezterm panes running AI tools
     ai_panes_by_tool_cwd: dict[tuple[str, str], list[dict]] = {}
     ai_panes_by_cwd: dict[str, list[dict]] = {}
     for p in panes:
+        ptty = normalize_tty(p.get("tty_name"))
+        if ptty:
+            pane_by_tty[ptty] = p
         raw_title = p.get("title") or ""
         cwd_p = p.get("cwd_path", "").rstrip("/")
         ptool = detect_pane_title_tool(raw_title)
@@ -555,7 +588,11 @@ def collect_sessions() -> list[dict]:
     sessions: list[dict] = []
     now = time.time()
 
-    def pick_pane_for(tool: str, cwd_str: str) -> dict | None:
+    def pick_pane_for(tool: str, cwd_str: str, tty: str = "") -> dict | None:
+        if tty and tty in pane_by_tty:
+            cand = pane_by_tty[tty]
+            if str(cand.get("pane_id")) not in used_pane_ids:
+                return cand
         key_cwd = (cwd_str or "").rstrip("/")
         if not key_cwd:
             return None
@@ -619,7 +656,8 @@ def collect_sessions() -> list[dict]:
                 pane_id = None
 
         if not pane_info:
-            pane_info = pick_pane_for("antigravity", cwd)
+            proc_tty = procs[pid].get("tty", "") if pid in procs else ""
+            pane_info = pick_pane_for("antigravity", cwd, proc_tty)
             pane_id = str(pane_info.get("pane_id")) if pane_info else None
 
         if pane_id and alive:
@@ -687,7 +725,7 @@ def collect_sessions() -> list[dict]:
         tool = pinfo["tool"]
         cwd = pinfo.get("cwd") or ""
         project = Path(cwd).name if cwd else f"pid:{pid}"
-        pane_info = pick_pane_for(tool, cwd)
+        pane_info = pick_pane_for(tool, cwd, pinfo.get("tty", ""))
         pane_id = str(pane_info.get("pane_id")) if pane_info else None
         if pane_id:
             used_pane_ids.add(pane_id)
@@ -709,6 +747,25 @@ def collect_sessions() -> list[dict]:
             st_init, reason_init, det_init = hook_res
             if st_init == "waiting":
                 snip_init = det_init
+                # Claude Code sends no event on approval/answer; cross-check the live screen
+                # so waiting clears immediately once the dialog is gone.
+                if pane_id:
+                    scr_st, scr_reason, scr_snip = inspect_pane_screen(pane_id, tool, pane_title)
+                    if scr_st == "active":
+                        st_init = "working"
+                        reason_init = ""
+                        det_init = "Working..."
+                        snip_init = ""
+                    elif scr_st == "not_active":
+                        st_init = "idle"
+                        reason_init = ""
+                        det_init = "Waiting for input"
+                        snip_init = ""
+                    elif scr_st == "waiting":
+                        if scr_reason:
+                            reason_init = scr_reason
+                        if scr_snip:
+                            snip_init = scr_snip
         elif pane_id:
             scr_st, scr_reason, scr_snip = inspect_pane_screen(pane_id, tool, pane_title)
             if scr_st == "waiting":

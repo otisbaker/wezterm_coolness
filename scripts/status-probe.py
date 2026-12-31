@@ -3,10 +3,9 @@
 
 Collects:
   1. Git branch, dirty count, ahead/behind for the active pane's CWD
-  2. Listening local dev server ports (filtered to real dev servers)
-  3. Contextual runtime versions (Python, Java, Node, Go, Rust) for the CWD
+  2. Contextual runtime versions for the CWD
 
-Writes atomic JSON to ~/.cache/wezterm-status/state.json.
+Writes atomic JSON to ~/.cache/wezterm-status/state.json (or a per-window path).
 """
 
 from __future__ import annotations
@@ -21,31 +20,6 @@ from pathlib import Path
 
 CACHE_DIR = Path.home() / ".cache" / "wezterm-status"
 STATE_FILE = CACHE_DIR / "state.json"
-PORTS_FILE = CACHE_DIR / "ports.json"
-
-DEV_PROCESS_NAMES = {
-    "node", "bun", "deno", "python", "python3", "uvicorn", "gunicorn",
-    "ruby", "puma", "java", "go", "air", "cargo", "vite", "next",
-    "esbuild", "webpack", "php", "beam.smp", "hugo", "flask", "rails",
-    "streamlit", "gradio", "docker-pr", "com.docke", "orbstack",
-    "postgres", "redis-ser", "mongod", "mysqld", "nginx", "caddy",
-}
-
-EXCLUDED_PROCESS_SUBSTRINGS = (
-    "controlce", "rapportd", "airplay", "sharingd", "identitys",
-    "wezterm", "antigrav", "language_", "spotify", "raycast",
-    "figma", "slack", "chrome", "firefox", "safari", "cursor",
-    "code", "electron", "dropbox", "1password", "mDNSRespo",
-)
-
-DEV_PORT_RANGES = (
-    (3000, 3999),
-    (4000, 4999),
-    (5000, 5999),
-    (8000, 8999),
-    (9000, 9099),
-)
-EXTRA_DEV_PORTS = {1313, 6379, 5432, 27017, 3306}
 
 
 def run_cmd(cmd: list[str], cwd: str | None = None, timeout: float = 1.5, combine_stderr: bool = False) -> str:
@@ -101,42 +75,6 @@ def probe_git(cwd: str) -> dict | None:
         "ahead": ahead,
         "behind": behind,
     }
-
-
-def is_dev_port(port: int) -> bool:
-    if port in EXTRA_DEV_PORTS:
-        return True
-    return any(lo <= port <= hi for lo, hi in DEV_PORT_RANGES)
-
-
-def probe_dev_ports() -> list[int]:
-    out = run_cmd(["/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:LISTEN"], timeout=1.5)
-    if not out:
-        return []
-
-    ports: set[int] = set()
-    for line in out.splitlines()[1:]:
-        parts = line.split()
-        if len(parts) < 9:
-            continue
-        proc = parts[0].lower()
-        if any(ex in proc for ex in EXCLUDED_PROCESS_SUBSTRINGS):
-            continue
-
-        # Address field is typically second-to-last (before "(LISTEN)")
-        addr = parts[-2] if parts[-1] == "(LISTEN)" else parts[-1]
-        m = re.search(r":(\d+)$", addr)
-        if not m:
-            continue
-        port = int(m.group(1))
-        if port < 1024:
-            continue
-
-        # Include if recognized dev process on a non-ephemeral port, or any dev port range
-        if (proc in DEV_PROCESS_NAMES and port < 49152) or is_dev_port(port):
-            ports.add(port)
-
-    return sorted(ports)
 
 
 def find_project_root(cwd: str) -> Path:
@@ -755,23 +693,10 @@ def main() -> None:
     now = time.time()
 
     prev = read_json_file(state_file)
-    ports_cache = read_json_file(PORTS_FILE)
-
     same_cwd = prev.get("cwd") == cwd
 
-    # Refresh git every call; reuse global ports for 5s and per-cwd runtimes for 25s
+    # Refresh git every call; reuse per-cwd runtimes for 25s
     git_info = probe_git(cwd)
-
-    if (now - float(ports_cache.get("ports_updated_at") or 0)) < 5.0 and "ports" in ports_cache:
-        ports = ports_cache["ports"]
-        ports_ts = ports_cache["ports_updated_at"]
-    elif (now - float(prev.get("ports_updated_at") or 0)) < 5.0 and "ports" in prev:
-        ports = prev["ports"]
-        ports_ts = prev["ports_updated_at"]
-    else:
-        ports = probe_dev_ports()
-        ports_ts = now
-        atomic_write_json(PORTS_FILE, {"ports": ports, "ports_updated_at": ports_ts})
 
     if same_cwd and (now - float(prev.get("runtimes_updated_at") or 0)) < 25.0 and "runtimes" in prev:
         runtimes = prev["runtimes"]
@@ -783,10 +708,8 @@ def main() -> None:
     data = {
         "cwd": cwd,
         "git": git_info,
-        "ports": ports,
         "runtimes": runtimes,
         "updated_at": now,
-        "ports_updated_at": ports_ts,
         "runtimes_updated_at": runtimes_ts,
     }
 
